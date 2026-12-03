@@ -32,20 +32,54 @@ def enabled() -> bool:
 
 
 # ---------- money ----------
-def quote(groceries_cents: int) -> dict:
-    """groceries + $75 service + 5% processing. Default fee base = groceries + service (Brooks: '$75 plus the cost of the groceries
-    plus a 5% processing fee' read as 5% of the whole subtotal). GROCERY_FEE_BASE=groceries switches to 5% of groceries only."""
+# Sales tax on OUR fees (Brooks t291u: "add sales tax"; Stripe Tax stays OFF, it is a paid feature). Combined state+local general rates
+# as of Dec 2026 (TX Comptroller Oct 2026 city table; CO DR 1002 Jul 2026).
+# Keyed by walmart_access PLAN property names. Walmart's own order total (which already includes any tax Walmart charged on the
+# groceries) is recorded as the grocery cost, so groceries are NOT taxed again here.
+TAX_PCT = {
+    "Enfield": "8.25", "Comal": "8.25", "MLK 108": "8.25", "MLK 109": "8.25", "MLK 108 & 109": "8.25", "MLK 202": "8.25",  # Austin
+    "106 Captains Cove": "8.25", "114 Captains Cove": "8.25",       # Cottonwood Shores / Horseshoe Bay TX, both 6.25 + 2.00
+    "113 Village Point": "8.875", "305 Village Point": "8.875",     # Breckenridge CO (2.9 + 2.0 county + 2.5 town + 0.75 transit + 0.725 housing)
+    "10 Glassier": "8.45",                                           # Basalt/Willits, Eagle County CO; confirm exact address with CDOR lookup
+    "San Luis Galveston": "8.25",                                    # not offered; listed so a stray quote still has a rate
+}
+TAX_DEFAULT_PCT = "8.25"
+
+
+def tax_rate_for(prop):
+    from decimal import Decimal
+    if prop in TAX_PCT:
+        return Decimal(TAX_PCT[prop]), False
+    return Decimal(os.environ.get("GROCERY_TAX_DEFAULT_PCT", TAX_DEFAULT_PCT)), True
+
+
+def _round_half_up(x):
+    from decimal import Decimal, ROUND_HALF_UP
+    return int(Decimal(x).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def quote(groceries_cents: int, prop: str | None = None) -> dict:
+    """groceries + $75 service + 5% processing + sales tax on our fees.
+    * groceries_cents = Walmart's order total (already includes any tax Walmart charged), passed through at cost.
+    * processing = 5% of (groceries + service), BEFORE tax (GROCERY_FEE_BASE=groceries switches to 5% of groceries only).
+    * tax = property's combined rate x (service + processing) by default (GROCERY_TAX_BASE=fees | fees_and_groceries | none).
+      Stripe Tax is never used."""
+    from decimal import Decimal
     g = int(groceries_cents)
     svc = int(os.environ.get("GROCERY_SERVICE_FEE_CENTS", "7500"))
     pct = float(os.environ.get("GROCERY_PROCESSING_PCT", "5"))
     base_mode = os.environ.get("GROCERY_FEE_BASE", "groceries_plus_service")
     base = g if base_mode == "groceries" else g + svc
     proc = int((base * pct / 100) + 0.5)   # round half up to the cent
+    tax_mode = os.environ.get("GROCERY_TAX_BASE", "fees")
+    rate, assumed = tax_rate_for(prop)
+    tax_base = {"none": 0, "fees": svc + proc, "fees_and_groceries": g + svc + proc}.get(tax_mode, svc + proc)
+    tax = _round_half_up(Decimal(tax_base) * rate / Decimal(100))
     return {"groceries_cents": g, "service_fee_cents": svc, "processing_pct": pct, "fee_base": base_mode,
-            "processing_fee_cents": proc, "total_cents": g + svc + proc}
+            "processing_fee_cents": proc, "tax_mode": tax_mode, "tax_pct": str(rate), "tax_base_cents": tax_base,
+            "tax_cents": tax, "tax_rate_assumed": assumed, "property": prop, "total_cents": g + svc + proc + tax}
 
 
-# ---------- store (encrypted Upstash, memory fallback) ----------
 def _key(rid):
     return "grocery:" + re.sub(r"[^A-Za-z0-9-]", "", str(rid))[:64]
 
@@ -247,7 +281,7 @@ def render_form(rec, code, tok, msg=""):
 <div><b>Arrival</b>{_esc(str(rec.get('arrival') or '')[:10])}</div><div><b>Guest</b>{_esc((rec.get('guest_name') or '').split(' ')[0])}</div></div>
 <div class="card note">Please be specific for each item: brand, type and size (for example "Horizon organic 2% milk, half gallon" or
 "Tillamook medium cheddar, 8 oz block", not just "milk" or "cheese"). Any item that's unclear will be confirmed with you before we order.
-Pricing: groceries at cost, plus a $75 stocking fee and a 5% processing fee. You'll get a secure payment link once your list is priced.</div>
+Pricing: groceries at cost, plus a $75 stocking fee, a 5% processing fee and sales tax on those fees. You'll get a secure payment link once your list is priced.</div>
 <form method="post" action="/grocery-form?r={urllib.parse.quote(code)}&t={_esc(tok)}"><div class="card">{body}</div>
 <div class="card"><label>Anything else? (allergies, delivery notes, preferred substitutions)</label><textarea name="guest_notes" rows="3">{_esc(rec.get('guest_notes'))}</textarea></div>
 <button type="submit">Submit my list</button></form>
@@ -368,9 +402,9 @@ def admin(body: dict, log_path=None):
     if act == "access_plan":   # per-property Walmart access plan, statuses only, never codes
         return {k: {kk: v.get(kk) for kk in ("offer", "garage", "gate", "door", "lock_online", "walmart_address", "note", "why")}
                 for k, v in walmart_access.PLAN.items()}
-    if act == "quote":
-        return quote(int(body.get("groceries_cents") or 0))
     rec = get(body.get("id") or "") or (find_by_code(body.get("reservation_code") or "") if body.get("reservation_code") else None)
+    if act == "quote":
+        return quote(int(body.get("groceries_cents") or 0), body.get("property") or (rec or {}).get("access_property"))
     if act == "get":
         if not rec:
             return {"error": "not_found"}
@@ -378,8 +412,8 @@ def admin(body: dict, log_path=None):
         msgs = {"form_message": f"Hi {first}! Here's your grocery order form for {rec.get('property')}. Please list each item with brand, "
                                 f"type and size, and note if substitutions are OK: {form_url(rec.get('reservation_code') or '')}"}
         if rec.get("payment_link_url") and rec.get("quote"):
-            msgs["payment_message"] = (f"Your grocery order is priced: ${rec['quote']['total_cents']/100:.2f} (groceries, $75 stocking fee and "
-                                       f"5% processing). Pay securely here and we'll have everything stocked before you arrive: {rec['payment_link_url']}")
+            msgs["payment_message"] = (f"Your grocery order is priced: ${rec['quote']['total_cents']/100:.2f} (groceries, $75 stocking fee, 5% processing "
+                                       f"and ${rec['quote'].get('tax_cents', 0)/100:.2f} sales tax on our fees). Pay securely here and we'll have everything stocked before you arrive: {rec['payment_link_url']}")
         return rec | {"form_url": form_url(rec.get("reservation_code") or ""), "enso_messages": msgs}
     if act == "update":
         if not rec:
@@ -388,7 +422,7 @@ def admin(body: dict, log_path=None):
         if "status" in ch and ch["status"] not in STATUSES:
             return {"error": "bad_status", "allowed": STATUSES}
         if "walmart_cart_cents" in ch:
-            rec["quote"] = quote(int(ch["walmart_cart_cents"]))
+            rec["quote"] = quote(int(ch["walmart_cart_cents"]), rec.get("access_property"))
         rec.update(ch)
         _event(rec, "admin update: " + ", ".join(sorted(ch)))
         _put(rec)
