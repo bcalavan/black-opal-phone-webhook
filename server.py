@@ -2047,10 +2047,11 @@ class H(BaseHTTPRequestHandler):
             if not rsv or code.upper() not in allowed:
                 dbg = {}
                 try:
-                    rows = _g_rows(f"/v1/reservations?limit=5&fields={RES_FIELDS_Q}&filters={q([{'field': 'confirmationCode', 'operator': '$contains', 'value': code}])}")
-                    dbg = {"rows": len(rows), "codes": [r.get("confirmationCode") for r in rows], "found": bool(rsv), "allowed": code.upper() in allowed}
+                    raw = guesty("GET", f"/v1/reservations?limit=5&fields={RES_FIELDS_Q}&filters={q([{'field': 'confirmationCode', 'operator': '$contains', 'value': code}])}")
+                    rows = raw.get("results") or []
+                    dbg = {"rows": len(rows), "codes": [r.get("confirmationCode") for r in rows], "found": bool(rsv), "allowed": code.upper() in allowed, "keys": list(raw)[:6] if isinstance(raw, dict) else str(raw)[:100]}
                 except Exception as ex:
-                    dbg = {"err": type(ex).__name__}
+                    dbg = {"err": type(ex).__name__, "detail": str(ex)[:300]}
                 return self._send(200, {"ok": False, "reason": "not_an_allowed_test_reservation", "debug": dbg})
             field, tm = body.get("field"), body.get("time")
             fields = "plannedArrival%20plannedDeparture%20checkIn%20checkOut%20listing.defaultCheckInTime%20listing.defaultCheckOutTime"
