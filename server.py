@@ -28,6 +28,7 @@ SEND_ENABLED = os.environ.get("SEND_ENABLED") == "1"
 LOG = os.environ.get("MESSAGES_LOG", os.path.join(os.path.dirname(os.path.abspath(__file__)), "messages.jsonl"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import enso_client
+import feed_store
 import august_client
 TZ = ZoneInfo(os.environ.get('PROPERTY_TZ', 'America/Chicago'))   # all active listings are in Texas
 WIFI_BEFORE_HOURS = 48
@@ -191,6 +192,8 @@ def send_boarding_pass_link(call_id, args):
         if m:
             link = m[-1]
     if not link:
+        link = (feed_record(rsv) or {}).get("arrival_url")   # fallback: stored Enso-feed record
+    if not link:
         return {"sent": False, "reason": "no_boarding_pass_link_in_thread"}
     body = "Black Opal Home Charters: here is your Boarding Pass for check-in steps, the rental agreement and upgrades. " + link
     if not SEND_ENABLED:
@@ -278,39 +281,77 @@ def get_wifi(call_id, args):
     if not (start <= now <= end):
         return {"ok": False, "reason": "outside_stay_window",
                 "say": "Wi-Fi details are shared from 48 hours before check-in through checkout. Everything is also in the Boarding Pass guidebook once it's time."}
+    w, fail = None, None
     if not enso_client.configured():
-        return {"ok": False, "reason": "wifi_source_not_connected", "say": "I can't pull the Wi-Fi up right now. It's in the Boarding Pass guidebook, or I can take a message."}
-    try:
-        w = enso_client.wifi_for_listing(guesty_listing_id=rsv.get("listing_id"), nickname=rsv.get("nickname"))
-    except enso_client.EnsoError as e:
-        return {"ok": False, "reason": f"source_error_{e.code}", "say": "I'm having trouble pulling that up. It's in the Boarding Pass guidebook, or I can take a message."}
-    if not w.get("found"):
-        return {"ok": False, "reason": "no_wifi_on_file_for_property", "say": "I don't have Wi-Fi details for this home. Check the Boarding Pass guidebook, or I can take a message."}
+        fail = "wifi_source_not_connected"
+    else:
+        try:
+            w = enso_client.wifi_for_listing(guesty_listing_id=rsv.get("listing_id"), nickname=rsv.get("nickname"))
+            if not w.get("found"):
+                w, fail = None, "no_wifi_on_file_for_property"
+        except enso_client.EnsoError as e:
+            fail = f"source_error_{e.code}"
+    source = "enso_console"
+    if not w:   # fallback: the stored Enso-feed record for THIS reservation only (same strong-verification and window checks above)
+        fr = feed_record(rsv)
+        if fr and fr.get("wifi_name"):
+            w, source = {"ssid": fr["wifi_name"], "password": fr.get("wifi_password")}, "enso_feed"
+    if not w:
+        say = {"wifi_source_not_connected": "I can't pull the Wi-Fi up right now. It's in the Boarding Pass guidebook, or I can take a message.",
+               "no_wifi_on_file_for_property": "I don't have Wi-Fi details for this home. Check the Boarding Pass guidebook, or I can take a message."}.get(
+            fail, "I'm having trouble pulling that up. It's in the Boarding Pass guidebook, or I can take a message.")
+        return {"ok": False, "reason": fail, "say": say}
     with LOCK, open(LOG, "a") as f:   # value is never logged
         f.write(json.dumps({"at": datetime.now(timezone.utc).isoformat(), "call_id": call_id, "type": "wifi_released",
-                            "reservation_id": rsv["id"], "listing_id": rsv.get("listing_id")}) + "\n")
+                            "reservation_id": rsv["id"], "listing_id": rsv.get("listing_id"), "source": source}) + "\n")
     return {"ok": True, "network": w["ssid"], "password": w.get("password") or None,
             "say": "Read the network name and password slowly, once, and offer to repeat. Never share door, gate or lock codes."}
 
 
+def feed_record(rsv):
+    """Stored Enso-feed record for this reservation (matched on the booking/confirmation code), or None."""
+    return feed_store.get((rsv or {}).get("code") or "")
+
+
+def _bp_from_feed(rsv):
+    """Fallback when the live Enso console lookup fails: read the guest's own pass through the link in the stored feed record."""
+    fr = feed_record(rsv)
+    link = (fr or {}).get("arrival_url")
+    if not link:
+        return None
+    st = enso_client.pass_state(enso_client.auth_from_link(link))
+    if not st.get("reachable"):
+        return None
+    reason = st.get("cannot_checkin_reason")
+    complete = bool(st.get("check_in_button_expected"))
+    return {"ok": True, "source": "enso_feed_link", "complete": complete, "check_in_button_available": complete, "opened": None, "checked_in": None,
+            "steps_left": [] if complete else [reason or "verification"],
+            "next": "All set; nothing to resend." if complete else "Tell the guest what's left (agreement, ID verification, then payment or waiver) and offer to text the link with send_boarding_pass_link."}
+
+
 def check_boarding_pass(call_id, args):
-    """Is the verified reservation's Boarding Pass finished? Read-only Enso console data. Never sends anything."""
+    """Is the verified reservation's Boarding Pass finished? Read-only. Live Enso console first; falls back to the stored Enso-feed record."""
     rsv = (CALLS.get(call_id) or {}).get("reservation")
     if not rsv:
         return {"ok": False, "reason": "not_verified_in_this_call"}
+    fail = None
     if not enso_client.configured():
-        return {"ok": False, "reason": "status_source_not_connected",
-                "say": "I can't check your status right now. I can text your Boarding Pass link so you can see what's left."}
-    try:
-        st = enso_client.boarding_pass_status(confirmation_code=rsv.get("code"), checkin_date=(rsv.get("check_in") or "")[:10])
-    except enso_client.EnsoError as e:
-        return {"ok": False, "reason": f"source_error_{e.code}", "say": "I can't check your status right now. I can text your Boarding Pass link."}
-    if not st.get("found"):
-        return {"ok": False, "reason": "not_found_in_enso", "say": "I can't see a Boarding Pass for that reservation yet. I can text you the link."}
-    complete = bool(st.get("verified"))
-    return {"ok": True, "complete": complete, "check_in_button_available": complete, "opened": st.get("opened"), "checked_in": st.get("checked_in"),
-            "deposit": st.get("deposit"), "steps_left": st.get("missing") or ([] if complete else ["verification"]),
-            "next": "All set; nothing to resend." if complete else "Tell the guest what's left (agreement, ID verification, then payment or waiver) and offer to text the link with send_boarding_pass_link."}
+        fail = "status_source_not_connected"
+    else:
+        try:
+            st = enso_client.boarding_pass_status(confirmation_code=rsv.get("code"), checkin_date=(rsv.get("check_in") or "")[:10])
+            if st.get("found"):
+                complete = bool(st.get("verified"))
+                return {"ok": True, "complete": complete, "check_in_button_available": complete, "opened": st.get("opened"), "checked_in": st.get("checked_in"),
+                        "deposit": st.get("deposit"), "steps_left": st.get("missing") or ([] if complete else ["verification"]),
+                        "next": "All set; nothing to resend." if complete else "Tell the guest what's left (agreement, ID verification, then payment or waiver) and offer to text the link with send_boarding_pass_link."}
+            fail = "not_found_in_enso"
+        except enso_client.EnsoError as e:
+            fail = f"source_error_{e.code}"
+    fb = _bp_from_feed(rsv)
+    if fb:
+        return fb
+    return {"ok": False, "reason": fail, "say": "I can't check your status right now. I can text your Boarding Pass link so you can see what's left."}
 
 
 # ===================== ADVANCED TOOLS (Dec 3): link check, requests, door-code help =====================
@@ -371,7 +412,14 @@ def _in_window(rsv, hours_before=WIFI_BEFORE_HOURS):
 
 
 def _find_link(rsv):
-    """Newest Boarding Pass link in the reservation's Guesty conversation. Returns (conversation_id, link) or (None, None). Never logged."""
+    """Newest Boarding Pass link: Guesty conversation first, then the stored Enso-feed record. Returns (conversation_id, link) or (None, None). Never logged."""
+    cid, link = _find_link_guesty(rsv)
+    if not link:
+        link = (feed_record(rsv) or {}).get("arrival_url")
+    return cid, link
+
+
+def _find_link_guesty(rsv):
     f = q([{"field": "reservation._id", "operator": "$eq", "value": rsv["id"]}])
     convs = guesty("GET", f"/v1/communication/conversations?limit=1&filters={f}").get("data", {}).get("conversations", [])
     if not convs:
@@ -603,6 +651,27 @@ class H(BaseHTTPRequestHandler):
         b = json.dumps(obj).encode()
         self.send_response(code); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
 
+    def _enso_feed(self):
+        """Backup data source: Enso workflow (webhook action) posts the booking-confirmed record here. Secret header X-Feed-Secret = env ENSO_FEED_SECRET."""
+        sec = os.environ.get("ENSO_FEED_SECRET", "")
+        if not sec or not hmac.compare_digest(self.headers.get("X-Feed-Secret", ""), sec):
+            return self._send(401, {"error": "unauthorized"})
+        n = int(self.headers.get("Content-Length", 0) or 0)
+        if n <= 0 or n > feed_store.MAX_BODY:
+            return self._send(413 if n > 0 else 400, {"error": "bad_size"})
+        try:
+            body = json.loads(self.rfile.read(n) or b"{}")
+        except ValueError:
+            return self._send(400, {"error": "bad_json"})
+        rec, dropped = feed_store.sanitize(body)
+        if not rec:
+            return self._send(422, {"error": "no_reservation_id"})
+        res = feed_store.put(rec)
+        with LOCK, open(LOG, "a") as f:   # NEVER the body or values: key names that were dropped, counts, last 4 of the booking id
+            f.write(json.dumps({"at": datetime.now(timezone.utc).isoformat(), "type": "enso_feed", "reservation_last4": rec["reservation_id"][-4:],
+                                "fields_stored": len(rec), "dropped_keys": dropped[:20], "persisted": res["persisted"]}) + "\n")
+        return self._send(200, {"ok": True, "stored": len(rec), "dropped": len(dropped), "persisted": res["persisted"]})
+
     def do_GET(self):
         self._send(200, {"ok": True, "send_enabled": SEND_ENABLED})
 
@@ -615,7 +684,9 @@ class H(BaseHTTPRequestHandler):
                 enso_client.KILLED["on"] = True
             elif self.path == "/admin/resume":
                 enso_client.KILLED["on"] = False
-            return self._send(200, {"killed": enso_client.KILLED["on"], "lock_tools_on": lock_tools_on(), "writes_allowed": enso_client.writes_allowed()})
+            return self._send(200, {"killed": enso_client.KILLED["on"], "lock_tools_on": lock_tools_on(), "writes_allowed": enso_client.writes_allowed(), "feed": feed_store.status()})
+        if self.path == "/enso-feed":
+            return self._enso_feed()
         if self.path != "/vapi":
             return self._send(404, {})
         if not SECRET or not hmac.compare_digest(self.headers.get("X-Vapi-Secret", ""), SECRET):
@@ -665,5 +736,5 @@ class H(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     if not SECRET:
-        sys.exit("Set VAPI_WEBHOOK_SECRET")
+        print("WARNING: VAPI_WEBHOOK_SECRET not set; /vapi answers 401 until it is set", file=sys.stderr)
     ThreadingHTTPServer((os.environ.get("BIND", "127.0.0.1"), int(os.environ.get("PORT", "8787"))), H).serve_forever()

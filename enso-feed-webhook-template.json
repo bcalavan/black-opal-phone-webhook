@@ -1,0 +1,16 @@
+{
+  "reservation_id": "<integration_booking_id>",
+  "arrival_date": "<checkin_date>",
+  "departure_date": "<checkout_date>",
+  "property_name": "<listing_name>",
+  "property_address1": "<listing_address1>",
+  "property_city": "<listing_city>",
+  "property_state": "<listing_state>",
+  "first_name": "<first_name>",
+  "last_name": "<last_name>",
+  "email_address1": "<guest_email>",
+  "phone1": "<guest_phone>",
+  "wifi_name": "<wifi_network>",
+  "wifi_password": "<wifi_password>",
+  "arrival_url": "<keycard_link>"
+}
