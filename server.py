@@ -1390,8 +1390,11 @@ class H(BaseHTTPRequestHandler):
             try:
                 ha = enso_client.host_actions(code) if code and enso_client.configured() else {"found": False}
                 row, gid, bid = enso_client._find_booking(code) if ha.get("found") else (None, None, None)
+                gshape = None
+                if gid:
+                    gshape = enso_client.shape_paths(enso_client._get(f"/guests/{urllib.parse.quote(gid)}"), limit=260)
                 return self._send(200, {"found": ha.get("found"), "items": ha.get("items"),
-                                        "row_shape": enso_client.shape_paths(row, limit=120) if row else None})
+                                        "row_shape": enso_client.shape_paths(row, limit=120) if row else None, "guest_shape": gshape})
             except Exception as e:
                 return self._send(200, {"error": type(e).__name__, "detail": getattr(e, "code", "")})
         if self.path == "/admin/enrich-feed":
