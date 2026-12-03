@@ -26,7 +26,7 @@ EARLY_ROW = {"name": "Early check-in 12 PM", "category": "Early Check-in", "prod
 
 class Base(unittest.TestCase):
     def setUp(self):
-        S.CALLS.clear(); S.LINKS.clear(); S.PASSES.clear(); S.FLAGS.clear(); S.PREWARM = False
+        S.CALLS.clear(); S.LINKS.clear(); S.PASSES.clear(); S.ENSO_PENDING.clear(); S.FLAGS.clear(); S.PREWARM = False
         import tempfile
         self._log, S.LOG = S.LOG, os.path.join(tempfile.mkdtemp(), "messages.jsonl")
         S.CALLS["c1"] = {"reservation": dict(RSV), "failed": 0, "caller": "+15126266547"}
@@ -59,6 +59,7 @@ class Base(unittest.TestCase):
         for p in self.patches:
             p.start()
         mock.patch.object(S.time, "sleep", lambda s: None).start()
+        mock.patch.object(S, "_warm_enso", lambda rsv=None: None).start()
 
     def _approve(self, kind, ids):
         self.approved.append(kind)

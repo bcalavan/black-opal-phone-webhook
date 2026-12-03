@@ -836,6 +836,30 @@ def _pass(rsv, link, fresh=False):
     return v
 
 
+ENSO_PENDING = {}      # reservation id -> (time, pending_requests result): 2 minute cache; also warms the Enso login (a cold login takes about 8 s)
+
+
+def _pending(rsv, fresh=False):
+    hit = ENSO_PENDING.get(rsv["id"])
+    if hit and not fresh and time.time() - hit[0] < 120:
+        return hit[1]
+    p = enso_client.pending_requests(rsv.get("code"))
+    ENSO_PENDING[rsv["id"]] = (time.time(), p)
+    return p
+
+
+def _warm_enso(rsv=None):
+    try:
+        if not enso_client.configured():
+            return
+        if rsv:
+            _pending(rsv)
+        else:
+            enso_client._credentials()
+    except Exception:
+        pass
+
+
 def _early_state(view, std):
     """accepted: the pass shows a check-in earlier than standard. pending: an early check-in row is bought but the time hasn't moved.
     not_bought: the row exists but isn't paid. not_found: no early check-in row on the pass (guest may still have paid; Enso login needed to be sure)."""
@@ -879,6 +903,7 @@ def checkin_help(call_id, args):
         w = _fmt_when(iso)
         if w:
             sent.append({"how": CHANNEL_WORDS.get(mod, "a message"), "when": w})
+    threading.Thread(target=_warm_enso, args=(rsv,), daemon=True).start()      # warm the Enso login while the pass is read
     out = {"ok": True, "link_sent": sent, "link_found": bool(link)}
     if sent:
         by = {}
@@ -1029,7 +1054,9 @@ def request_early_checkin_approval(call_id, args):
         out.update(flagged=True, reason="rate_limited", say=FLAGGED_SAY)
         return out
     try:
-        p = enso_client.pending_requests(rsv.get("code"))
+        p = _pending(rsv)
+        if not p.get("found") or "pending_checkin" not in p.get("pending", []):
+            p = _pending(rsv, fresh=True)         # re-read once before deciding nothing is pending
         if not p.get("found") or "pending_checkin" not in p.get("pending", []):
             flag_for_team("early_checkin", rsv, "no pending early check-in request found in Enso")
             out.update(flagged=True, reason="nothing_pending_in_enso", say=FLAGGED_SAY)
@@ -1354,10 +1381,24 @@ class H(BaseHTTPRequestHandler):
             return self._send(200, grocery.admin(body, LOG))
         if self.path == "/enso-feed":
             return self._enso_feed()
+        if self.path == "/admin/enso-probe":     # read-only: the console's pending Approve cards for one booking, labels only (no ids, no values)
+            adm = os.environ.get("ADMIN_SECRET", "")
+            if not adm or not hmac.compare_digest(self.headers.get("X-Admin-Secret", ""), adm):
+                return self._send(401, {"error": "unauthorized"})
+            n = int(self.headers.get("Content-Length", 0) or 0)
+            code = (json.loads(self.rfile.read(n) or b"{}") if 0 < n <= 4096 else {}).get("code", "")
+            try:
+                ha = enso_client.host_actions(code) if code and enso_client.configured() else {"found": False}
+                row, gid, bid = enso_client._find_booking(code) if ha.get("found") else (None, None, None)
+                return self._send(200, {"found": ha.get("found"), "items": ha.get("items"),
+                                        "row_shape": enso_client.shape_paths(row, limit=120) if row else None})
+            except Exception as e:
+                return self._send(200, {"error": type(e).__name__, "detail": getattr(e, "code", "")})
         if self.path == "/admin/enrich-feed":
             return self._admin_enrich()
         if self.path in ("/", "/keepalive"):
             INDEX.refresh_async()          # QStash/GitHub keep-alive ping: keeps the free instance awake and the lookup index warm
+            threading.Thread(target=_warm_enso, daemon=True).start()     # and the Enso session fresh (re-login only when the 50 minute token is due)
             return self._send(200, {"ok": True})
         if self.path != "/vapi":
             return self._send(404, {})

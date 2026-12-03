@@ -461,3 +461,54 @@ def pass_view(auth_token):
             "check_in_at": _parse_pass_when(booking.get("value") if "check" in str(booking.get("label", "")).lower() else ""),
             "standard_check_in": str(listing.get("checkin_time") or ""), "standard_check_out": str(listing.get("checkout_time") or ""),
             "fees": fees}
+
+
+# ======================= HOST ACTIONS (console "Approve" buttons), Dec 3 =======================
+def _find_booking(code):
+    """(row, guest_id, booking_id) for a confirmation code from /guests?query=, or (None, None, None)."""
+    for r in _rows(_get("/guests", {"query": code})):
+        if code.upper() not in json.dumps(r).upper():
+            continue
+        gid = next((v for k, v in _walk(r) if k == "guest_id" and isinstance(v, str)), None) or next((v for k, v in _walk(r) if k == "id" and isinstance(v, str)), None)
+        bid = next((v for k, v in _walk(r) if k == "booking_id" and isinstance(v, str)), None)
+        return r, gid, bid
+    return None, None, None
+
+
+def host_actions(code):
+    """The console's own pending 'Approve / Decline' cards for one booking, as the console reads them: GET /guests/{id}, then the booking's
+    actions.{booking_actions,bp_actions,bp_upsells,bp_fees}. Returns {'found', 'ids', 'items': [{section, label, has_deny, early}]} and keeps the
+    raw action objects in '_raw' (never logged or returned to a caller)."""
+    row, gid, bid = _find_booking(code)
+    if not (row and gid):
+        return {"found": False}
+    g = _get(f"/guests/{urllib.parse.quote(gid)}")
+    items, raw = [], []
+    bookings = []
+    for k, v in _walk(g):
+        if k == "actions" and isinstance(v, dict):
+            bookings.append(v)
+    for acts in bookings:
+        for sec in ("booking_actions", "bp_actions", "bp_upsells", "bp_fees"):
+            for it in acts.get(sec) or []:
+                if isinstance(it, dict):
+                    blob = json.dumps(it)
+                    items.append({"section": sec, "label": str(it.get("label") or "")[:80], "has_deny": bool(it.get("deny")),
+                                  "early": bool(re.search(r"early|check.?in", blob, re.I)) and not re.search(r"late|check.?out", str(it.get("label") or ""), re.I)})
+                    raw.append(it)
+    return {"found": True, "ids": {"guest_id": gid, "booking_id": bid}, "items": items, "_raw": raw}
+
+
+def approve_host_action(code, index):
+    """POST /actions exactly as the console's Approve button does: body {action: <the card's action_options>, booking_id, guest_id}.
+    DRY RUN unless ALLOW_WRITES=1 (and no kill switch)."""
+    ha = host_actions(code)
+    if not ha.get("found") or index is None or index >= len(ha["_raw"]):
+        return {"ok": False, "reason": "action_not_found"}
+    it = ha["_raw"][index]
+    conf = it.get("confirm") if isinstance(it.get("confirm"), dict) else None
+    opts = (conf or {}).get("action_options") or it.get("action_options") or it
+    body = {"action": opts, "booking_id": ha["ids"]["booking_id"], "guest_id": ha["ids"]["guest_id"]}
+    if not all([body["booking_id"], body["guest_id"]]):
+        return {"ok": False, "reason": "missing_enso_ids"}
+    return {"ok": True, **_write("/actions", body, "approve host action")}
