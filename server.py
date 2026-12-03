@@ -161,7 +161,7 @@ _ID_WORD = re.compile(r"(?<![A-Za-z0-9_-])ID(?![A-Za-z0-9_-])")
 def speakable(o):
     """Text-to-speech reads the word ID as 'Idaho': spell it I.D. in every string a tool returns (keys, codes and Wi-Fi names are left alone)."""
     if isinstance(o, str):
-        return _ID_WORD.sub("I.D.", o)
+        return _ID_WORD.sub("I.D.", o).replace("I.D..", "I.D.")
     if isinstance(o, list):
         return [speakable(x) for x in o]
     if isinstance(o, dict):
