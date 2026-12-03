@@ -16,7 +16,7 @@ Safety defaults:
 Guesty auth reuses the 24h token cache gapi.sh keeps (Guesty limits new tokens per day).
 In a real serverless deploy, store that token in a KV store instead of a file.
 """
-import json, os, re, subprocess, sys, time, hmac, threading, urllib.parse
+import urllib.request, json, os, re, subprocess, sys, time, hmac, threading, urllib.parse
 from zoneinfo import ZoneInfo
 from datetime import timedelta
 from datetime import datetime, timezone
@@ -1221,7 +1221,404 @@ def request_early_checkin_approval(call_id, args):
     return request_upgrade_approval(call_id, dict(args or {}, kind="early_checkin"))
 
 
-ADV_TOOLS = {"checkin_help": checkin_help, "request_upgrade_approval": request_upgrade_approval, "request_early_checkin_approval": request_early_checkin_approval,
+# ======================= PROPERTY KNOWLEDGE, POOL HEAT, STRIPE UPSELL LINKS (Dec 3, 2026) =======================
+import property_pack as PP
+
+PACK_KEY = "bo_pack_v1"
+
+
+def _pack_persist(pack):
+    if feed_store.external_ready():
+        feed_store._redis(["SET", PACK_KEY, feed_store._enc().encrypt(json.dumps(pack).encode()).decode()])
+
+
+def _pack_load_persisted():
+    """Prefer a newer rebuilt pack saved in Redis over the file baked into the image."""
+    if not feed_store.external_ready():
+        return False
+    blob = feed_store._redis(["GET", PACK_KEY])
+    if not blob:
+        return False
+    pack = json.loads(feed_store._enc().decrypt(blob.encode()))
+    if (pack.get("built_at") or "") > (PP.PACK.get("built_at") or ""):
+        PP.set_pack(pack, "redis")
+        return True
+    return False
+
+
+def _pack_fetch_guesty(listing_id):
+    return guesty("GET", f"/v1/listings/{listing_id}")
+
+
+def _pack_fetch_enso(nick, gid):
+    pages = enso_client.listing_content_safe(nick)
+    for p in pages:
+        items = p.get("items") or []
+        if any(i["path"] == "listing.nickname" and i["text"] == nick for i in items) or any(i["path"] == "listing_content.listing_id" and i["text"].endswith(gid) for i in items):
+            return items
+    raise RuntimeError("enso_page_not_found")
+
+
+def pack_refresh():
+    if not enso_client.configured():
+        raise RuntimeError("enso_not_configured")
+    return PP.refresh(_pack_fetch_guesty, _pack_fetch_enso, _pack_persist)
+
+
+PACK_REFRESH_HOURS = float(os.environ.get("PACK_REFRESH_HOURS", "24"))
+
+
+def _pack_loop():
+    """Boot: file -> Redis copy if newer. Then rebuild the live parts (Guesty + Enso) once a day. Answers never wait on this."""
+    time.sleep(30)
+    try:
+        _pack_load_persisted()
+    except Exception as e:
+        _slog(evt="pack_load_failed", err=type(e).__name__)
+    while True:
+        try:
+            built = PP.PACK.get("built_at") or ""
+            age_h = (datetime.now(timezone.utc) - datetime.fromisoformat(built)).total_seconds() / 3600 if built else 1e9
+            if age_h >= PACK_REFRESH_HOURS - 0.5:
+                st = pack_refresh()
+                _slog(evt="pack_refresh", ms=st.get("ms"), err=st.get("last_error"))
+        except Exception as e:
+            PP.STATUS["last_error"] = type(e).__name__
+            _slog(evt="pack_refresh_failed", err=type(e).__name__)
+        time.sleep(1800)
+
+
+def _home_key(rsv, said=None):
+    return PP.resolve_home(said or "", (rsv or {}).get("listing_id")) or PP.resolve_home((rsv or {}).get("nickname") or "")
+
+
+def property_info(call_id, args):
+    """Answers about a home from the compiled pack: sleeping arrangements, bathrooms, TVs, kitchen, parking, pool, laundry, rules, upgrades and prices. Memory only."""
+    rsv = (CALLS.get(call_id) or {}).get("reservation")
+    said = (args.get("property") or "").strip()
+    key = PP.resolve_home(said) if said else None
+    if not key and rsv:
+        key = _home_key(rsv)
+    if not key:
+        return {"found": False, "reason": "which_home", "say": "Ask which home they mean (the house number and street, or the unit), then call property_info again."}
+    topic = (args.get("topic") or args.get("question") or "").strip()
+    out = PP.query(key, topic)
+    lid = PP.HOMES[key]["ids"][0]
+    out["home"] = spoken_address(lid, None) or key
+    h = PP.PACK["homes"].get(key) or {}
+    if "pool" in (out.get("topics") or []) or "pool" in topic.lower() or "hot tub" in topic.lower():
+        out["has_pool"], out["has_hot_tub"] = h.get("has_pool"), h.get("has_hot_tub")
+        if not h.get("has_pool") and not h.get("has_hot_tub"):
+            out["say"] = "This home has no pool or hot tub. Say so plainly; don't suggest one."
+    out["rules"] = ("Answer from `facts` in plain words, a few sentences, and say 'from the photos' for items marked from photos. Never read a code, password or Wi-Fi detail. "
+                    "If `documented` is false, say you don't have that detail and offer to take a message; do not guess.")
+    return out
+
+
+def _nights(rsv):
+    a = datetime.strptime(rsv["check_in"][:10], "%Y-%m-%d"); b = datetime.strptime(rsv["check_out"][:10], "%Y-%m-%d")
+    return max(1, (b - a).days)
+
+
+def _guest_contact(rsv):
+    """Phone/email on the reservation, for texting or emailing a link. Never returned to the model."""
+    rows = _g_rows(f"/v1/reservations/{rsv['id']}?fields=guest.phone%20guest.email%20guest.fullName")
+    g = (rows[0].get("guest") if rows else {}) or {}
+    return g.get("phone") or rsv.get("phone"), g.get("email"), g.get("fullName")
+
+
+def send_guest_message(rsv, method, subject, body):
+    """Send a text or email through the reservation's Guesty conversation. Returns True if Guesty accepted it. Never called unless a feature flag is on."""
+    f = q([{"field": "reservation._id", "operator": "$eq", "value": rsv["id"]}])
+    convs = guesty("GET", f"/v1/communication/conversations?limit=1&filters={f}").get("data", {}).get("conversations", [])
+    if not convs:
+        return False
+    mod = {"type": "email"} if method == "email" else {"type": "sms"}
+    payload = {"module": mod, "body": body}
+    if method == "email":
+        payload["subject"] = subject
+    r = guesty("POST", f"/v1/communication/conversations/{convs[0]['_id']}/send-message", payload)
+    return r.get("status") in (200, 201) or "_id" in json.dumps(r)[:400]
+
+
+# ---- Stripe (plain HTTPS, no SDK) ----
+STRIPE_API = "https://api.stripe.com/v1"
+LINKS = {}      # (reservation id, kind, time) -> {"url", "at"}; stops duplicate links inside 24 h
+
+
+def stripe_configured():
+    return bool(os.environ.get("STRIPE_SECRET_KEY"))
+
+
+def _stripe_post(path, fields):
+    data = urllib.parse.urlencode(fields).encode()
+    req = urllib.request.Request(STRIPE_API + path, data=data, method="POST", headers={"Authorization": "Bearer " + os.environ["STRIPE_SECRET_KEY"], "Content-Type": "application/x-www-form-urlencoded"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.loads(r.read() or b"{}")
+
+
+def stripe_payment_link(name, amount_usd, meta):
+    """Create a one-time Stripe Payment Link. meta is copied onto the Checkout Session and the payment so the webhook can act on it."""
+    f = {"line_items[0][price_data][currency]": "usd", "line_items[0][price_data][unit_amount]": str(int(round(amount_usd * 100))),
+         "line_items[0][price_data][product_data][name]": name, "line_items[0][quantity]": "1", "restrictions[completed_sessions][limit]": "1"}
+    for k, v in meta.items():
+        f[f"metadata[{k}]"] = str(v)[:480]
+        f[f"payment_intent_data[metadata][{k}]"] = str(v)[:480]
+    r = _stripe_post("/payment_links", f)
+    return r.get("url"), r.get("id")
+
+
+def _hhmm_label(t):
+    h, m = (int(x) for x in t.split(":"))
+    return f"{(h % 12) or 12}{'' if m == 0 else ':%02d' % m} {'AM' if h < 12 else 'PM'}"
+
+
+def _within_30_min(rsv, kind, hhmm):
+    day = rsv["check_in"][:10] if kind == "early_checkin" else rsv["check_out"][:10]
+    y, m, d = (int(x) for x in day.split("-")); hh, mm = (int(x) for x in hhmm.split(":"))
+    delta = (datetime(y, m, d, hh, mm, tzinfo=TZ) - datetime.now(TZ)).total_seconds() / 60
+    return -60 <= delta <= 30
+
+
+def create_payment_link(call_id, args):
+    """Phone tool: text or email a Stripe payment link for an early check-in or late checkout at the home's tier price. Gated by STRIPE_UPSELL_LINKS_ENABLED."""
+    kind = (args.get("kind") or "").strip()
+    if kind not in KIND_WORDS:
+        return {"ok": False, "reason": "unknown_kind", "allowed": list(KIND_WORDS)}
+    st = CALLS.get(call_id) or {}
+    rsv = st.get("reservation")
+    if not rsv:
+        return {"ok": False, "reason": "not_verified_in_this_call"}
+    if rsv["strength"] != "strong":
+        return {"ok": False, "reason": "needs_stronger_verification", "say": "For that I need the confirmation code, or you calling from the phone number on the reservation. Ask for one, then look up again."}
+    if rsv.get("status") not in ("confirmed", "checked_in"):
+        return {"ok": False, "reason": "reservation_not_active"}
+    return upsell_link(rsv, kind, (args.get("time") or "").strip(), (args.get("method") or "sms").strip().lower(), "phone")
+
+
+def _norm_time(t):
+    t = (t or "").strip().lower().replace(" ", "")
+    m = re.match(r"^(\d{1,2})(?::?(\d{2}))?(am|pm)?$", t)
+    if not m:
+        return None
+    h, mi, ap = int(m.group(1)), int(m.group(2) or 0), m.group(3)
+    if ap == "pm" and h < 12:
+        h += 12
+    if ap == "am" and h == 12:
+        h = 0
+    return f"{h:02d}:{mi:02d}" if 0 <= h < 24 else None
+
+
+def upsell_link(rsv, kind, time_text, method, source):
+    words = KIND_WORDS[kind]
+    key = _home_key(rsv)
+    hhmm = _norm_time(time_text)
+    out = {"ok": True, "kind": kind, "sent": False, "flagged": False}
+    if manual_only(rsv):
+        flag_for_team(kind, rsv, f"{words} link requested on 106/114 Captains Cove; no payment link sent; needs Brooks and management ({source})", urgent=True)
+        out.update(flagged=True, urgent=True, reason="captains_cove_manual", say=URGENT_SAY)
+        return out
+    tiers = (PP.TIERS.get(key) or {}).get("early" if kind == "early_checkin" else "late")
+    if not tiers:
+        flag_for_team(kind, rsv, f"{words} link requested but no price tiers on file for this home ({source})")
+        out.update(flagged=True, reason="no_price_tiers", say="I don't have a price for that at this home. I've flagged it, and the team will send the options.")
+        return out
+    if not hhmm or hhmm not in tiers:
+        out.update(ok=False, reason="pick_a_listed_time", options={_hhmm_label(t): f"${p}" for t, p in tiers.items()},
+                   say="Offer only these times and prices, and ask which they want. Don't invent a time or a price.")
+        return out
+    std_in = "16:00"
+    if kind == "early_checkin" and hhmm >= std_in:
+        out.update(ok=False, reason="not_earlier_than_standard", say="That isn't earlier than the standard 4 PM check-in. Offer one of the listed earlier times.")
+        return out
+    if kind == "late_checkout" and hhmm <= "10:00":
+        out.update(ok=False, reason="not_later_than_standard", say="That isn't later than the standard 10 AM checkout. Offer one of the listed later times.")
+        return out
+    try:
+        conflict = turnover_conflict(rsv, kind)
+    except Exception:
+        conflict = None
+    if conflict is None or conflict:
+        flag_for_team(kind, rsv, f"{words} link: " + ("could not check the same-day turnover" if conflict is None else "another stay turns over the same day at this home (MLK units included)") + f"; no link sent ({source})")
+        out.update(flagged=True, reason="back_to_back" if conflict else "turnover_check_failed", say=FLAGGED_SAY)
+        return out
+    price = tiers[hhmm]
+    out.update(time=hhmm, time_label=_hhmm_label(hhmm), price=price)
+    if method not in ("sms", "email"):
+        method = "sms"
+    if os.environ.get("STRIPE_UPSELL_LINKS_ENABLED", "0") != "1" or not stripe_configured():
+        flag_for_team(kind, rsv, f"{words} {_hhmm_label(hhmm)} ${price}: payment link ready to send by {method}; auto-send is OFF ({'no Stripe key' if not stripe_configured() else 'flag off'}); send by hand ({source})", ev="upsell_link_pending")
+        out.update(flagged=True, reason="links_off", say=f"Tell the guest the {words} at {_hhmm_label(hhmm)} is ${price}, and that you'll have the payment link sent shortly. Don't say it was sent.")
+        return out
+    dup = LINKS.get((rsv["id"], kind, hhmm))
+    if dup and time.time() - dup["at"] < 86400:
+        url = dup["url"]
+    else:
+        try:
+            url, pid = stripe_payment_link(f"{words.title()} at {_hhmm_label(hhmm)}", price,
+                                           {"type": kind, "reservation_id": rsv["id"], "new_time": hhmm, "listing_id": rsv.get("listing_id") or "", "code_tail": str(rsv.get("code"))[-4:]})
+        except Exception as e:
+            flag_for_team(kind, rsv, f"Stripe link creation failed ({type(e).__name__})", ev="approval_error")
+            out.update(flagged=True, reason="stripe_error", say=FLAGGED_SAY)
+            return out
+        LINKS[(rsv["id"], kind, hhmm)] = {"url": url, "at": time.time()}
+    phone, email, _name = _guest_contact(rsv)
+    if method == "email" and not email:
+        method = "sms"
+    body = f"Black Opal Home Charters: pay here for your {words} at {_hhmm_label(hhmm)} (${price}). Once it's paid we'll update your time. {url}"
+    ok = False
+    try:
+        ok = send_guest_message(rsv, method, f"Your {words} at {_hhmm_label(hhmm)}", body)
+    except Exception:
+        ok = False
+    flag_for_team(kind, rsv, f"{words} {_hhmm_label(hhmm)} ${price}: Stripe payment link {'sent by ' + method if ok else 'created but NOT sent'} ({source})", ev="upsell_link_sent" if ok else "approval_error")
+    out.update(sent=bool(ok), method=method, flagged=not ok)
+    out["say"] = (f"I've {'texted' if method == 'sms' else 'emailed'} the payment link to the {'number' if method == 'sms' else 'email'} on the reservation. Once it's paid, I'll update your {words} time to {_hhmm_label(hhmm)}. "
+                  if ok else "I couldn't send it just now; I've flagged it so the team sends it right away. ")
+    if ok and _within_30_min(rsv, kind, hhmm):
+        out["say"] += "Because that time is close, mention the new code can take up to 15 minutes to update."
+    return out
+
+
+def verify_stripe_signature(raw, header, secret, tolerance=300, now=None):
+    """Stripe-Signature: t=timestamp,v1=hex hmac-sha256(secret, f'{t}.{payload}'). Constant-time compare, timestamp tolerance."""
+    try:
+        parts = dict(p.split("=", 1) for p in header.split(",") if "=" in p)
+        t = int(parts["t"])
+        sigs = [p.split("=", 1)[1] for p in header.split(",") if p.startswith("v1=")]
+    except Exception:
+        return False
+    if abs((now or time.time()) - t) > tolerance:
+        return False
+    exp = hmac.new(secret.encode(), f"{t}.".encode() + raw, "sha256").hexdigest()
+    return any(hmac.compare_digest(exp, s) for s in sigs)
+
+
+def apply_paid_upsell(session):
+    """checkout.session.completed for one of our links. Early check-in / late checkout: (flag-gated) set the planned arrival/departure time on the Guesty reservation.
+    Pool heat: tell Brooks to start heating the morning of arrival. Every payment lands in the Command Center with what Brooks must do."""
+    meta = session.get("metadata") or {}
+    kind, rid, new_time = meta.get("type"), meta.get("reservation_id"), meta.get("new_time")
+    if kind not in KIND_WORDS and kind != "pool_heat" or not rid:
+        return {"handled": False, "reason": "not_an_upsell_session"}
+    if kind in KIND_WORDS and not re.match(r"^\d{2}:\d{2}$", new_time or ""):
+        return {"handled": False, "reason": "bad_time"}
+    if session.get("payment_status") not in ("paid", "no_payment_required"):
+        return {"handled": False, "reason": "not_paid"}
+    if not events.seen_new(f"stripe:{session.get('id')}"):
+        return {"handled": True, "duplicate": True}
+    rows = _g_rows(f"/v1/reservations/{rid}?fields={RES_FIELDS_Q}")
+    r = rows[0] if rows else {}
+    rsv = {"id": rid, "code": r.get("confirmationCode") or "", "nickname": (r.get("listing") or {}).get("nickname"), "listing_id": r.get("listingId"),
+           "check_in": r.get("checkInDateLocalized") or "", "check_out": r.get("checkOutDateLocalized") or "", "strength": "strong", "status": r.get("status")}
+    home = spoken_address(rsv.get("listing_id"), rsv.get("nickname")) or rsv.get("nickname") or "the home"
+    amt = (session.get("amount_total") or 0) / 100
+    if kind == "pool_heat":
+        flag_for_team("pool_heat", rsv, f"PAID ${amt:.2f}, {meta.get('days')} days: BROOKS, start pool heat the morning of {rsv['check_in']} at {home} (controller writes are off; do it by hand or have the pool person do it)", urgent=True, ev="upsell_paid")
+        sent = False
+        if os.environ.get("POOL_HEAT_LINK_ENABLED", "0") == "1":
+            try:
+                key = PP.ID_TO_KEY.get(rsv.get("listing_id") or "")
+                m1, m2 = pool_heat_messages(key, home, meta.get("days"), amt, paid=True)
+                sent = send_guest_message(rsv, "sms", "Pool heating paid", m1) and send_guest_message(rsv, "sms", "Pool heating tips", m2)
+            except Exception:
+                sent = False
+        return {"handled": True, "confirmation_sent": bool(sent)}
+    words = KIND_WORDS[kind]
+    field = "plannedArrival" if kind == "early_checkin" else "plannedDeparture"
+    todo = "BROOKS: tell the cleaners the new time and make sure the home is ready" if kind == "early_checkin" else "BROOKS: tell the cleaners the new checkout time"
+    if os.environ.get("GUESTY_TIME_UPDATE_ENABLED", "0") != "1":
+        flag_for_team(kind, rsv, f"PAID ${amt:.2f} for {words} at {_hhmm_label(new_time)} at {home}; Guesty time update is OFF: set {field} to {new_time} by hand. {todo}", urgent=True, ev="upsell_paid")
+        return {"handled": True, "updated": False, "reason": "guesty_update_off"}
+    try:
+        guesty("PUT", f"/v1/reservations/{rid}", {field: new_time})
+        back = _g_rows(f"/v1/reservations/{rid}?fields={field}")
+        ok = bool(back) and str(back[0].get(field, "")).startswith(new_time)
+    except Exception as e:
+        flag_for_team(kind, rsv, f"PAID ${amt:.2f} for {words} at {_hhmm_label(new_time)} at {home} but the Guesty update FAILED ({type(e).__name__}): set {field} to {new_time} by hand NOW. {todo}", urgent=True, ev="approval_error")
+        return {"handled": True, "updated": False, "reason": "guesty_error"}
+    if ok:
+        flag_for_team(kind, rsv, f"PAID ${amt:.2f} for {words} at {_hhmm_label(new_time)} at {home}; Guesty {field} set to {new_time} (read back OK). {todo}", urgent=True, ev="upsell_paid")
+    else:
+        flag_for_team(kind, rsv, f"PAID ${amt:.2f} for {words} at {_hhmm_label(new_time)} at {home}; Guesty did not read back {field}={new_time}: check and set by hand. {todo}", urgent=True, ev="approval_error")
+    return {"handled": True, "updated": ok}
+
+
+# ---- pool heat ----
+def pool_heat_messages(key, home, days, price, url=None, paid=False):
+    """Two texts: the link (or the paid confirmation) and the pool-care instructions. No codes. Instructions come from Enso's Pool / Hot Tub guidebook pages when the home has them."""
+    app = PP.POOL_APP.get(key)
+    first = (f"Black Opal Home Charters: thank you, your pool heating at {home} is paid. We'll start heating the morning of your arrival so it's at or near temperature."
+             if paid else f"Black Opal Home Charters: pay here for {days} days of pool heating at {home} (${price}): {url} Once it's paid, we start heating the morning of your arrival so it's at or near temperature.")
+    instr = PP.pool_instructions(key, 700)
+    second = ("Pool heat tips: " + (f"Download the {app} app to see and control the pool and spa. " if app else "")
+              + (instr + " " if instr else "Your Boarding Pass guidebook has the pool and spa instructions for this home. ")
+              + "There is one heater: if you switch to the hot tub/spa, switch back to pool heat when you're finished or the pool will get cold (it doesn't switch back by itself). "
+              "We heat the pool to 88 F. Please don't set it higher: it costs more and extra charges apply. The hot tub can go up to 104 F.")
+    return first, second
+
+
+def pool_heat(call_id, args):
+    """Phone tool for the pool question. action 'offer' (default): returns the exact script when the home has a pool; 'send_link': sends a Stripe payment link for the home's pool-heat price."""
+    st = CALLS.get(call_id) or {}
+    rsv = st.get("reservation")
+    said = (args.get("property") or "").strip()
+    key = PP.resolve_home(said) if said else (_home_key(rsv) if rsv else None)
+    if not key:
+        return {"ok": False, "reason": "which_home", "say": "Ask which home they mean first."}
+    h = PP.PACK["homes"].get(key) or {}
+    if not h.get("has_pool"):
+        return {"ok": True, "applicable": False, "has_hot_tub": h.get("has_hot_tub"),
+                "say": ("This home has no pool, so don't mention one or any pool heating." + (" If they ask about the hot tub, say it's heated and included." if h.get("has_hot_tub") else " Don't mention a pool or hot tub."))}
+    action = (args.get("action") or "offer").strip()
+    heat = PP.POOL_HEAT.get(key)
+    if action != "send_link":
+        note = ("$450 covers up to three days of heating, then $150 for each extra day. Quote it only if they ask." if heat and "per_day" in heat else
+                "$150 covers up to three days of heating; longer stays are priced by the team. Quote it only if they ask." if heat else "No price is on file for this home: don't quote one.")
+        return {"ok": True, "applicable": True, "has_hot_tub": h.get("has_hot_tub"), "say_exactly": PP.POOL_SCRIPT, "then_ask": "Would you like the pool heated?", "price_note": note,
+                "if_yes": "Call pool_heat again with action send_link and ask whether they want it by text or email."}
+    if not rsv:
+        return {"ok": False, "reason": "not_verified_in_this_call"}
+    if rsv["strength"] != "strong":
+        return {"ok": False, "reason": "needs_stronger_verification", "say": "For that I need the confirmation code, or you calling from the phone number on the reservation."}
+    method = (args.get("method") or "sms").strip().lower()
+    out = {"ok": True, "sent": False, "flagged": False}
+    home = spoken_address(rsv.get("listing_id"), rsv.get("nickname")) or "your home"
+    try:
+        hours_to_checkin = (datetime.strptime(rsv["check_in"][:10] + " 16:00", "%Y-%m-%d %H:%M").replace(tzinfo=TZ) - datetime.now(TZ)).total_seconds() / 3600
+    except Exception:
+        hours_to_checkin = 999
+    days = max(1, int(args.get("days") or _nights(rsv)))
+    price, needs_team = PP.pool_heat_price(key, days)
+    if needs_team or hours_to_checkin < 24:
+        why = "no pool-heat price on file for this stay length" if needs_team else "arrival is inside 24 hours; pool heat needs more than a day"
+        flag_for_team("pool_heat", rsv, f"pool heat requested at {home}, {days} days: {why}; team to follow up", ev="flag")
+        out.update(flagged=True, reason="needs_team", say="I'll have our team send you the pool heat details and the payment link shortly.")
+        return out
+    out.update(days=days, price=price)
+    if os.environ.get("POOL_HEAT_LINK_ENABLED", "0") != "1" or not stripe_configured():
+        flag_for_team("pool_heat", rsv, f"pool heat {days} days ${price} at {home}: payment link ready to send by {method}; auto-send is OFF ({'no Stripe key on the server' if not stripe_configured() else 'flag off'}); send by hand", ev="upsell_link_pending", urgent=True)
+        out.update(flagged=True, reason="links_off", say=f"Tell them the pool heat for {days} days is ${price}, and that you'll have the payment link sent shortly. Don't say it was sent.")
+        return out
+    try:
+        url, _pid = stripe_payment_link(f"Pool heating, {days} days", price, {"type": "pool_heat", "reservation_id": rsv["id"], "days": days, "listing_id": rsv.get("listing_id") or "", "code_tail": str(rsv.get("code"))[-4:]})
+        phone, email, _ = _guest_contact(rsv)
+        if method == "email" and not email:
+            method = "sms"
+        m1, m2 = pool_heat_messages(key, home, days, price, url)
+        ok = send_guest_message(rsv, method, "Pool heating payment link", m1)
+        if ok:
+            send_guest_message(rsv, method, "Pool heating tips", m2)
+    except Exception as e:
+        flag_for_team("pool_heat", rsv, f"pool heat link failed ({type(e).__name__})", ev="approval_error", urgent=True)
+        out.update(flagged=True, reason="stripe_error", say="I couldn't send it just now; I've flagged it so the team sends it right away.")
+        return out
+    flag_for_team("pool_heat", rsv, f"pool heat {days} days ${price} at {home}: payment link {'sent by ' + method if ok else 'created but NOT sent'}", ev="upsell_link_sent" if ok else "approval_error")
+    out.update(sent=bool(ok), method=method, say=(f"I've {'texted' if method == 'sms' else 'emailed'} the payment link and the pool tips. Once it's paid we start heating the morning of arrival." if ok else "I couldn't send it; the team will."))
+    return out
+
+
+ADV_TOOLS = {"property_info": property_info, "pool_heat": pool_heat, "create_payment_link": create_payment_link, "checkin_help": checkin_help, "request_upgrade_approval": request_upgrade_approval, "request_early_checkin_approval": request_early_checkin_approval,
              "check_guest_link": check_guest_link, "guide_checkin_steps": guide_checkin_steps, "get_pending_requests": get_pending_requests,
              "approve_request": approve_request, "diagnose_door_code": diagnose_door_code, "remote_unlock": remote_unlock, "send_backup_code": send_backup_code}
 
@@ -1587,6 +1984,13 @@ class H(BaseHTTPRequestHandler):
                 return self._send(200, {"error": type(e).__name__, "detail": getattr(e, "code", "")})
         if u.path == "/admin/flags":
             return self._send(200, {"flags": list(FLAGS)})
+        if u.path == "/admin/pack-status":
+            return self._send(200, {"status": {**PP.STATUS, "built_at": PP.PACK.get("built_at"), "source": PP.PACK.get("source")}, "coverage": PP.coverage()})
+        if u.path == "/admin/pack-query":
+            t0 = time.time()
+            res = PP.query(PP.resolve_home((qs.get("home") or [""])[0]) or "", (qs.get("q") or [""])[0])
+            res["ms"] = round((time.time() - t0) * 1000, 2)
+            return self._send(200, res)
         if u.path == "/admin/enso-listing-content":
             try:
                 pg = enso_client.listing_content_safe((qs.get("query") or [""])[0])
@@ -1598,17 +2002,35 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         if urllib.parse.urlparse(self.path).path == "/grocery-form":
             return self._grocery_form("GET")
-        if urllib.parse.urlparse(self.path).path in ("/admin/events", "/admin/enso-pending", "/admin/flags", "/admin/enso-listing-content"):
+        if urllib.parse.urlparse(self.path).path in ("/admin/events", "/admin/enso-pending", "/admin/flags", "/admin/enso-listing-content", "/admin/pack-status", "/admin/pack-query"):
             if not self._admin_ok():
                 return self._send(401, {"error": "unauthorized"})
             return self._admin_read(self.path)
         self._send(200, {"ok": True, "send_enabled": SEND_ENABLED})
 
     def do_POST(self):
-        if urllib.parse.urlparse(self.path).path in ("/admin/events", "/admin/enso-pending", "/admin/enso-listing-content"):
+        if urllib.parse.urlparse(self.path).path in ("/admin/events", "/admin/enso-pending", "/admin/enso-listing-content", "/admin/pack-status", "/admin/pack-query"):
             if not self._admin_ok():
                 return self._send(401, {"error": "unauthorized"})
             return self._admin_read(self.path)
+        if self.path == "/stripe-webhook":      # Stripe events (checkout.session.completed); the signature is the only auth
+            n = int(self.headers.get("Content-Length", 0) or 0)
+            raw = self.rfile.read(n) if 0 < n <= 200000 else b""
+            sec = os.environ.get("STRIPE_WEBHOOK_SECRET", "")
+            if not sec or not verify_stripe_signature(raw, self.headers.get("Stripe-Signature", ""), sec):
+                return self._send(400, {"error": "bad_signature"})
+            try:
+                ev = json.loads(raw)
+                res = apply_paid_upsell((ev.get("data") or {}).get("object") or {}) if ev.get("type") in ("checkout.session.completed", "checkout.session.async_payment_succeeded") else {"handled": False, "reason": "ignored_event"}
+            except Exception as e:
+                _slog(evt="stripe_webhook_error", err=type(e).__name__)
+                return self._send(500, {"error": "processing_failed"})        # Stripe retries; the handler is idempotent
+            return self._send(200, {"received": True, **res})
+        if self.path == "/admin/pack-refresh":
+            if not self._admin_ok():
+                return self._send(401, {"error": "unauthorized"})
+            threading.Thread(target=lambda: (pack_refresh() if enso_client.configured() else None), daemon=True).start()
+            return self._send(200, {"started": True})
         if self.path == "/admin/enso-approve":       # approve one pending early check-in / late checkout with the SAME checks as the phone tool (no window rule)
             if not self._admin_ok():
                 return self._send(401, {"error": "unauthorized"})
@@ -1642,6 +2064,11 @@ class H(BaseHTTPRequestHandler):
                                     "grocery_flow_enabled": os.environ.get("GROCERY_FLOW_ENABLED") == "1",
                                     "guest_email_update_enabled": os.environ.get("GUEST_EMAIL_UPDATE_ENABLED") == "1",
                                     "events": events.status(),
+                                    "stripe_key_set": stripe_configured(), "stripe_webhook_secret_set": bool(os.environ.get("STRIPE_WEBHOOK_SECRET")),
+                                    "pool_heat_link_enabled": os.environ.get("POOL_HEAT_LINK_ENABLED") == "1",
+                                    "stripe_upsell_links_enabled": os.environ.get("STRIPE_UPSELL_LINKS_ENABLED") == "1",
+                                    "guesty_time_update_enabled": os.environ.get("GUESTY_TIME_UPDATE_ENABLED") == "1",
+                                    "property_pack": {"homes": len(PP.PACK["homes"]), "built_at": PP.PACK.get("built_at"), "source": PP.PACK.get("source"), **PP.STATUS},
                                     "early_checkin_test_window_open": early_checkin_window_open(), "flags": len(FLAGS)})
         if urllib.parse.urlparse(self.path).path == "/grocery-form":
             return self._grocery_form("POST")
@@ -1743,6 +2170,8 @@ class H(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     if not SECRET:
         print("WARNING: VAPI_WEBHOOK_SECRET not set; /vapi answers 401 until it is set", file=sys.stderr)
+    PP.load_file()
+    threading.Thread(target=_pack_loop, daemon=True).start()       # daily rebuild of the property knowledge pack
     threading.Thread(target=_pending_loop, daemon=True).start()   # new Enso upgrade requests -> persistent events (read-only)
     threading.Thread(target=_index_loop, daemon=True).start()     # reservation index: ready before the first call, refreshed every few minutes
     ThreadingHTTPServer((os.environ.get("BIND", "127.0.0.1"), int(os.environ.get("PORT", "8787"))), H).serve_forever()
