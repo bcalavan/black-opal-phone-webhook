@@ -639,7 +639,7 @@ def listing_content_safe(query, max_pages=6):
     return out
 
 
-_TIME_KEY = re.compile(r"time|date|start|end|seam|enso_edited|arriv|depart|check_?in|check_?out|status|sync|source|channel|integration_type|updated|modified|created|edited|override|custom", re.I)
+_TIME_KEY = re.compile(r"integration|pms_|merged|listing_id|time|date|start|end|seam|enso_edited|arriv|depart|check_?in|check_?out|status|sync|source|channel|integration_type|updated|modified|created|edited|override|custom", re.I)
 _LOCKISH = re.compile(r"lock|device|august|access|door|pass|code|key|pin", re.I)
 
 
