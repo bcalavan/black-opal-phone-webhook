@@ -129,7 +129,7 @@ def _get(path, params=None):
     from botocore.credentials import Credentials
     with _lock:
         c = _credentials()
-        url = API + path + (("?" + urllib.parse.urlencode(params)) if params else "")
+        url = API + path + (("?" + urllib.parse.urlencode(params, quote_via=urllib.parse.quote)) if params else "")
         req = AWSRequest(method="GET", url=url, headers={"X-Enso-User-Id": _sess["sub"], "Accept": "application/json"})
         SigV4Auth(Credentials(c["AccessKeyId"], c["SecretKey"], c["SessionToken"]), "execute-api", REGION).add_auth(req)
         r = urllib.request.Request(url, headers=dict(req.headers.items()), method="GET")
@@ -552,7 +552,7 @@ def pending_list(max_guests=25):
     """READ-ONLY: every pending host request (early check-in, late checkout, other upsell, any channel) as the console's 'Host Actions Required'
     filter shows them. Returns [{code, property, check_in, check_out, kind, label, section}]. No guest names, contacts or ids."""
     rows, last = [], None
-    for params in ({"filters": json.dumps(PENDING_FILTER), "query": ""}, {"filters": json.dumps(PENDING_FILTER)}):
+    for params in ({"filters": json.dumps(PENDING_FILTER, separators=(",", ":")), "query": ""}, {"filters": json.dumps(PENDING_FILTER, separators=(",", ":"))}):
         try:
             rows = _rows(_get("/guests", params)); last = None; break
         except EnsoError as e:
