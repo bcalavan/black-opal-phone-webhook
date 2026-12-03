@@ -35,7 +35,8 @@ class Base(unittest.TestCase):
         os.environ.pop("KILL_SWITCH", None)
         E.KILLED["on"] = False
         self.approved = []
-        self.cards = [{"idx": 0, "section": "bp_upsells", "label": "Early check-in", "has_deny": True, "early": True}]
+        self.kind_cards = "early"; self.allowed_seen = None
+        self.cards = [{"idx": 0, "section": "bp_upsells", "label": "Early check-in", "has_deny": True, "kind": "early_checkin", "early": True, "late": False}]
         posts = [{"createdAt": "2026-11-27T23:35:14.676Z", "module": {"type": "email"}, "body": "x " + LINK},
                  {"createdAt": "2026-11-27T23:35:15.632Z", "module": {"type": "sms"}, "body": "y " + LINK},
                  {"createdAt": "2026-11-27T23:25:34.722Z", "module": {"type": "log"}, "body": "New guest reservation"}]
@@ -62,9 +63,10 @@ class Base(unittest.TestCase):
         mock.patch.object(S.time, "sleep", lambda s: None).start()
         mock.patch.object(S, "_warm_enso", lambda rsv=None: None).start()
 
-    def _approve(self, code, idx, ha=None):
-        self.approved.append("early_checkin")
-        return {"ok": True, "dry_run": not E.writes_allowed(), "did": "approve"}
+    def _approve(self, code, idx, ha=None, allowed=False):
+        self.approved.append("early_checkin" if self.kind_cards == "early" else "late_checkout")
+        self.allowed_seen = allowed
+        return {"ok": True, "dry_run": not allowed, "did": "approve"}
 
     def tearDown(self):
         S.guesty = self._g; S.LOG = self._log
@@ -160,7 +162,23 @@ class EarlyApproval(Base):
     def test_captains_cove_is_manual_only(self):
         os.environ.update(ALLOW_WRITES="1", EARLY_CHECKIN_APPROVE_ENABLED="1")
         S.CALLS["c1"]["reservation"]["nickname"] = "114 Captains Cove"
-        self.assertEqual(S.request_early_checkin_approval("c1", {})["reason"], "manual_only"); self.assertEqual(self.approved, [])
+        out = S.request_early_checkin_approval("c1", {})
+        self.assertEqual(out["reason"], "captains_cove_manual"); self.assertEqual(self.approved, [])
+        self.assertTrue(out["urgent"]); self.assertIn("I'll check with our cleaners and management about getting that approved as soon as possible", out["say"])
+        self.assertTrue(S.FLAGS[-1]["urgent"]); self.assertIn("URGENT", S.FLAGS[-1]["text"])
+
+    def test_106_by_nickname_or_listing_id_is_also_manual(self):
+        os.environ.update(EARLY_CHECKIN_APPROVE_ENABLED="1")
+        for nick, lid in (("Captain Cove", "x"), ("anything", "67c72538d739fe00189d0217"), ("anything", "6ad9250e2601d60013a8d214")):
+            S.CALLS["c1"]["reservation"].update(nickname=nick, listing_id=lid); S.FLAGS.clear()
+            self.assertEqual(S.request_early_checkin_approval("c1", {})["reason"], "captains_cove_manual")
+        self.assertEqual(self.approved, [])
+
+    def test_captains_cove_unpaid_is_not_urgent(self):
+        os.environ.update(EARLY_CHECKIN_APPROVE_ENABLED="1")
+        S.CALLS["c1"]["reservation"]["nickname"] = "114 Captains Cove"
+        self.view = view(fees=[dict(EARLY_ROW, purchased=False, status="unpaid")])
+        self.assertEqual(S.request_early_checkin_approval("c1", {})["reason"], "early_checkin_not_paid"); self.assertEqual(S.FLAGS, [])
 
     def test_already_accepted_makes_no_write(self):
         os.environ.update(ALLOW_WRITES="1", EARLY_CHECKIN_APPROVE_ENABLED="1")
@@ -173,10 +191,17 @@ class EarlyApproval(Base):
         self.view = view(fees=[dict(EARLY_ROW, purchased=False, status="unpaid")])
         self.assertEqual(S.request_early_checkin_approval("c1", {})["reason"], "early_checkin_not_paid"); self.assertEqual(self.approved, [])
 
-    def test_flag_on_but_allow_writes_off_flags(self):
-        os.environ.update(ALLOW_WRITES="0", EARLY_CHECKIN_APPROVE_ENABLED="1")
+    def test_scoped_gate_does_not_need_allow_writes_and_opens_nothing_else(self):
+        os.environ.update(ALLOW_WRITES="0", EARLY_CHECKIN_APPROVE_ENABLED="1", GROCERY_FLOW_ENABLED="0", GUEST_EMAIL_UPDATE_ENABLED="0")
         out = S.request_early_checkin_approval("c1", {})
-        self.assertTrue(out["flagged"]); self.assertIn("writes_off", out["reason"]); self.assertEqual(self.approved, [])
+        self.assertTrue(out["approved"]); self.assertTrue(self.allowed_seen)
+        self.assertFalse(E.writes_allowed()); self.assertFalse(S.lock_tools_on())
+        self.assertTrue(E._write("/actions", {"a": 1}, "x").get("dry_run"))          # the generic write path is still shut
+
+    def test_flag_off_never_passes_allowed(self):
+        os.environ.update(ALLOW_WRITES="1", EARLY_CHECKIN_APPROVE_ENABLED="0")
+        out = S.request_early_checkin_approval("c1", {})
+        self.assertTrue(out["flagged"]); self.assertEqual(self.approved, []); self.assertIn("flag_off", out["reason"])
 
     def test_enabled_approves_and_reports_new_time(self):
         os.environ.update(ALLOW_WRITES="1", EARLY_CHECKIN_APPROVE_ENABLED="1")
@@ -193,7 +218,7 @@ class EarlyApproval(Base):
 
     def test_test_mode_scoped_to_caller_and_window(self):
         until = (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat()
-        os.environ.update(ALLOW_WRITES="1", EARLY_CHECKIN_APPROVE_ENABLED="test", EARLY_CHECKIN_TEST_UNTIL=until,
+        os.environ.update(ALLOW_WRITES="0", EARLY_CHECKIN_APPROVE_ENABLED="test", EARLY_CHECKIN_TEST_UNTIL=until,
                           EARLY_CHECKIN_TEST_CALLER="512-626-6547", EARLY_CHECKIN_TEST_RES="")
         self.assertEqual(S.early_checkin_write_ok(RSV, "+15126266547"), (True, "test_caller"))
         self.assertEqual(S.early_checkin_write_ok(RSV, "+15125550000")[0], False)          # another caller, other reservation code: not in scope
@@ -232,7 +257,7 @@ class EarlyApproval(Base):
     def test_enso_error_flags_not_crashes(self):
         os.environ.update(ALLOW_WRITES="1", EARLY_CHECKIN_APPROVE_ENABLED="1")
 
-        def boom(code, idx, ha=None):
+        def boom(code, idx, ha=None, allowed=False):
             raise E.EnsoError("http_400")
         with mock.patch.object(E, "approve_host_action", boom):
             out = S.request_early_checkin_approval("c1", {})
@@ -320,14 +345,14 @@ class HostActions(unittest.TestCase):
         b1 = {"booking_id": "B1", "ota_confirmation_code": "HA-OkFT36z", "guest_id": "G1", "actions": {"bp_upsells": [card]}}
         with self._fake([b1]), mock.patch.dict(os.environ, {"ALLOW_WRITES": "1"}), mock.patch.object(E, "_post", lambda path, body: sent.append((path, body)) or {"ok": 1}):
             ha = E.host_actions("HA-OkFT36z")
-            r = E.approve_host_action("HA-OkFT36z", 0, ha)
+            r = E.approve_host_action("HA-OkFT36z", 0, ha, allowed=True)
         self.assertFalse(r["dry_run"]); self.assertEqual(sent, [("/actions", {"action": {"action_id": "approve_x"}, "booking_id": "B1", "guest_id": "G1"})])
 
-    def test_dry_run_when_writes_off(self):
+    def test_dry_run_when_not_allowed_even_if_allow_writes_on(self):
         card = {"label": "Early Check-in", "action_options": {"action_id": "approve_x"}}
         sent = []
         b1 = {"booking_id": "B1", "ota_confirmation_code": "HA-OkFT36z", "guest_id": "G1", "actions": {"bp_upsells": [card]}}
-        with self._fake([b1]), mock.patch.dict(os.environ, {"ALLOW_WRITES": "0"}), mock.patch.object(E, "_post", lambda path, body: sent.append(1)):
+        with self._fake([b1]), mock.patch.dict(os.environ, {"ALLOW_WRITES": "1"}), mock.patch.object(E, "_post", lambda path, body: sent.append(1)):
             ha = E.host_actions("HA-OkFT36z")
             r = E.approve_host_action("HA-OkFT36z", 0, ha)
         self.assertTrue(r["dry_run"]); self.assertEqual(sent, [])
@@ -336,6 +361,123 @@ class HostActions(unittest.TestCase):
         bks = [{"booking_id": "B1", "ota_confirmation_code": "X1", "actions": {}}, {"booking_id": "B2", "ota_confirmation_code": "X2", "actions": {}}]
         with self._fake(bks):
             self.assertEqual(E.host_actions("HA-OkFT36z")["found"], False)
+
+
+class LateCheckoutAndGroups(Base):
+    def setUp(self):
+        super().setUp()
+        mock.patch.object(S, "_in_window", lambda rsv, hours_before=48: True).start()
+        os.environ.update(EARLY_CHECKIN_APPROVE_ENABLED="1")
+        self.kind_cards = "late"
+        self.cards = [{"idx": 0, "section": "bp_upsells", "label": "Late Check-out 2 PM", "has_deny": True, "kind": "late_checkout", "early": False, "late": True}]
+        self.view = view(fees=[{"name": "Late Check-out 2 PM", "category": "Late Check-out", "product_type": "checkout", "purchased": True, "status": "paid"}])
+
+    def test_late_checkout_approved_when_no_checkin_after(self):
+        out = S.request_upgrade_approval("c1", {"kind": "late_checkout"})
+        self.assertTrue(out["approved"]); self.assertEqual(self.approved, ["late_checkout"])
+        self.assertIn("checkIn", self.last_path)         # looked for a stay arriving after their checkout
+
+    def test_late_checkout_blocked_by_same_day_checkin(self):
+        self.turnover = [{"_id": "next"}]
+        out = S.request_upgrade_approval("c1", {"kind": "late_checkout"})
+        self.assertEqual(out["reason"], "back_to_back"); self.assertEqual(self.approved, [])
+
+    def test_late_checkout_needs_a_late_card_not_an_early_one(self):
+        self.cards = [{"idx": 0, "section": "bp_upsells", "label": "Early check-in", "has_deny": True, "kind": "early_checkin", "early": True, "late": False}]
+        out = S.request_upgrade_approval("c1", {"kind": "late_checkout"})
+        self.assertEqual(out["reason"], "nothing_pending_in_enso"); self.assertEqual(self.approved, [])
+
+    def test_late_checkout_unpaid(self):
+        self.view = view(fees=[{"name": "Late Check-out", "category": "Late Check-out", "product_type": "checkout", "purchased": False, "status": "unpaid"}])
+        self.assertEqual(S.request_upgrade_approval("c1", {"kind": "late_checkout"})["reason"], "late_checkout_not_paid")
+
+    def test_captains_cove_late_checkout_is_urgent_never_approved(self):
+        S.CALLS["c1"]["reservation"]["nickname"] = "114 Captains Cove"
+        out = S.request_upgrade_approval("c1", {"kind": "late_checkout"})
+        self.assertTrue(out["urgent"]); self.assertEqual(self.approved, [])
+
+    def test_unknown_kind(self):
+        self.assertEqual(S.request_upgrade_approval("c1", {"kind": "pets"})["reason"], "unknown_kind")
+
+    def test_mlk_units_and_combined_listing_conflict_both_ways(self):
+        self.assertEqual(sorted(S.related_listings("69d6f54dc00b6500141ad0ad")), sorted(["69d6f54dc00b6500141ad0ad", "6ac924bb01907b00227e1ed4"]))
+        self.assertEqual(sorted(S.related_listings("69d6f54caafb260014bdb407")), sorted(["69d6f54caafb260014bdb407", "6ac924bb01907b00227e1ed4"]))
+        self.assertEqual(len(S.related_listings("6ac924bb01907b00227e1ed4")), 3)
+        self.assertEqual(S.related_listings("other"), ["other"])
+        S.CALLS["c1"]["reservation"]["listing_id"] = "69d6f54dc00b6500141ad0ad"
+        S.turnover_conflict(S.CALLS["c1"]["reservation"], "early_checkin")
+        import urllib.parse
+        self.assertIn("6ac924bb01907b00227e1ed4", urllib.parse.unquote(self.last_path))      # 109 also checks the combined listing
+        S.CALLS["c1"]["reservation"]["listing_id"] = "6ac924bb01907b00227e1ed4"
+        S.turnover_conflict(S.CALLS["c1"]["reservation"], "late_checkout")
+        p = urllib.parse.unquote(self.last_path)
+        self.assertIn("69d6f54caafb260014bdb407", p); self.assertIn("69d6f54dc00b6500141ad0ad", p)       # the combined listing checks both units
+
+
+class EventsAndAdmin(Base):
+    def setUp(self):
+        super().setUp()
+        import events as EV
+        self.EV = EV
+        EV._MEM.clear(); EV._SEEN.clear(); EV._LAST_SEQ[0] = 0
+        mock.patch.object(EV, "_ext", lambda: False).start()
+
+    def test_events_are_ordered_and_pollable(self):
+        a = self.EV.emit("flag", "one"); b = self.EV.emit("approved", "two", True)
+        self.assertEqual([e["seq"] for e in self.EV.since(0)], [a["seq"], b["seq"]])
+        self.assertEqual([e["text"] for e in self.EV.since(a["seq"])], ["two"])
+        self.assertTrue(self.EV.since(0)[1]["urgent"])
+
+    def test_flag_and_approval_create_events_without_secrets(self):
+        os.environ.update(EARLY_CHECKIN_APPROVE_ENABLED="1")
+        mock.patch.object(S, "_in_window", lambda rsv, hours_before=48: True).start()
+        S.request_early_checkin_approval("c1", {})
+        ev = self.EV.since(0)
+        self.assertEqual([e["kind"] for e in ev], ["approved"])
+        self.assertNotIn("SECRET", json.dumps(ev)); self.assertNotIn("auth=", json.dumps(ev)); self.assertEqual(ev[0]["data"]["code_tail"], "T36z")
+
+    def test_urgent_event_for_captains_cove(self):
+        os.environ.update(EARLY_CHECKIN_APPROVE_ENABLED="1")
+        mock.patch.object(S, "_in_window", lambda rsv, hours_before=48: True).start()
+        S.CALLS["c1"]["reservation"]["nickname"] = "114 Captains Cove"
+        S.request_early_checkin_approval("c1", {})
+        ev = self.EV.since(0)
+        self.assertTrue(ev[0]["urgent"]); self.assertIn("URGENT", ev[0]["text"])
+
+    def test_scan_emits_each_new_request_once_and_marks_106_114_urgent(self):
+        items = [{"code": "AB-123456", "property": "MLK 109", "check_in": "2026-12-04", "check_out": "2026-12-05", "kind": "early_checkin", "label": "Early check-in", "section": "bp_upsells"},
+                 {"code": "ZZ-999999", "property": "114 Captains Cove", "check_in": "2026-12-04", "check_out": "2026-12-05", "kind": "late_checkout", "label": "Late check-out", "section": "bp_upsells"}]
+        with mock.patch.object(E, "pending_list", lambda: list(items)):
+            self.assertEqual(S._scan_pending_once(), 2)
+            self.assertEqual(S._scan_pending_once(), 0)
+        ev = self.EV.since(0)
+        self.assertEqual([e["kind"] for e in ev], ["request_new", "request_new"])
+        self.assertEqual([e["urgent"] for e in ev], [False, True])
+        self.assertEqual(ev[1]["data"]["code_tail"], "9999")
+
+    def test_pending_view_flags_captains_cove(self):
+        items = [{"code": "AB-123456", "property": "MLK 109", "check_in": "", "check_out": "", "kind": "early_checkin", "label": "x", "section": "bp_upsells"},
+                 {"code": "ZZ-999999", "property": "Captain Cove", "check_in": "", "check_out": "", "kind": "early_checkin", "label": "x", "section": "bp_upsells"}]
+        with mock.patch.object(E, "pending_list", lambda: list(items)):
+            v = S.pending_requests_view()
+        self.assertEqual([r["urgent"] for r in v], [False, True])
+
+    def test_admin_approval_uses_same_checks_without_window(self):
+        rsv = dict(RSV)
+        with mock.patch.object(S, "_in_window", lambda r, hours_before=48: False):
+            out = S.approve_upgrade(rsv, "early_checkin", "", "admin", check_window=False)
+        self.assertTrue(out["approved"] is False or out["approved"])
+        self.turnover = [{"_id": "x"}]
+        out = S.approve_upgrade(rsv, "early_checkin", "", "admin", check_window=False)
+        self.assertEqual(out["reason"], "back_to_back")
+
+    def test_rsv_from_code_needs_exactly_one(self):
+        rows = [{"_id": "r9", "confirmationCode": "HA-OkFT36z", "listingId": "L", "listing": {"nickname": "MLK 109"}, "checkInDateLocalized": "2026-12-04", "checkOutDateLocalized": "2026-12-05", "status": "confirmed"}]
+        with mock.patch.object(S, "_g_rows", lambda path: list(rows)):
+            r = S._rsv_from_code("ha0kft36z")
+        self.assertEqual(r["id"], "r9"); self.assertEqual(r["nickname"], "MLK 109")
+        with mock.patch.object(S, "_g_rows", lambda path: rows + rows):
+            self.assertIsNone(S._rsv_from_code("HA-OkFT36z"))
 
 
 if __name__ == "__main__":

@@ -475,10 +475,36 @@ def _find_booking(code):
     return None, None, None
 
 
+def _classify(label, sec, blob):
+    """early_checkin | late_checkout | other for one console card."""
+    if re.search(r"verif", label, re.I):
+        return "other"
+    if re.search(r"late|check.?out", label, re.I):
+        return "late_checkout"
+    if re.search(r"early", label, re.I) or (sec == "bp_upsells" and re.search(r"early|check.?in", blob, re.I)):
+        return "early_checkin"
+    return "other"
+
+
+def _cards(booking):
+    """(items, raw) for one booking's pending console cards (actions.booking_actions / bp_actions / bp_upsells / bp_fees)."""
+    acts = booking.get("actions") if isinstance(booking.get("actions"), dict) else {}
+    items, raw = [], []
+    for sec in ("booking_actions", "bp_actions", "bp_upsells", "bp_fees"):
+        for it in acts.get(sec) or []:
+            if isinstance(it, dict):
+                label, blob = str(it.get("label") or ""), json.dumps(it)
+                kind = _classify(label, sec, blob)
+                items.append({"idx": len(raw), "section": sec, "label": label[:80], "has_deny": bool(it.get("deny")), "kind": kind,
+                              "early": kind == "early_checkin", "late": kind == "late_checkout"})
+                raw.append(it)
+    return items, raw
+
+
 def host_actions(code):
     """The console's own pending 'Approve / Decline' cards for ONE booking, as the console reads them: GET /guests/{id}, pick the booking whose
-    confirmation code matches, then its actions.{booking_actions,bp_actions,bp_upsells,bp_fees}. Returns {'found', 'ids', 'items': [{idx, section,
-    label, has_deny, early}]}; the raw card objects stay in '_raw' (in memory only, never logged or returned to a caller)."""
+    confirmation code matches, then its cards. Returns {'found', 'ids', 'items'}; the raw card objects stay in '_raw' (in memory only,
+    never logged or returned to a caller)."""
     row, gid, _bid = _find_booking(code)
     if not (row and gid):
         return {"found": False}
@@ -492,22 +518,21 @@ def host_actions(code):
     if len(pick) != 1:
         return {"found": False, "reason": "booking_not_unique"}
     b = pick[0]
-    acts = b.get("actions") if isinstance(b.get("actions"), dict) else {}
-    items, raw = [], []
-    for sec in ("booking_actions", "bp_actions", "bp_upsells", "bp_fees"):
-        for it in acts.get(sec) or []:
-            if isinstance(it, dict):
-                label, blob = str(it.get("label") or ""), json.dumps(it)
-                early = (bool(re.search(r"early", label, re.I)) or (sec == "bp_upsells" and bool(re.search(r"early|check.?in", blob, re.I)))) \
-                    and not re.search(r"late|check.?out|verif", label, re.I)
-                items.append({"idx": len(raw), "section": sec, "label": label[:80], "has_deny": bool(it.get("deny")), "early": early})
-                raw.append(it)
+    items, raw = _cards(b)
     return {"found": True, "ids": {"guest_id": b.get("guest_id") or gid, "booking_id": b.get("booking_id")}, "items": items, "_raw": raw}
 
 
-def approve_host_action(code, index, ha=None):
+def _write_scoped(path, body, describe, allowed):
+    """A write that does NOT depend on ALLOW_WRITES: the caller passes its own narrow gate (allowed). Still stopped by the kill switch."""
+    if not allowed or os.environ.get("KILL_SWITCH") == "1" or KILLED["on"]:
+        return {"dry_run": True, "would": describe, "path": path, "body_keys": sorted(body.keys())}
+    return {"dry_run": False, "response_keys": sorted((_post(path, body) or {}).keys()), "did": describe}
+
+
+def approve_host_action(code, index, ha=None, allowed=False):
     """POST /actions exactly as the console's Approve button does: body {action: <the card's action_options>, booking_id, guest_id}.
-    DRY RUN unless ALLOW_WRITES=1 (and no kill switch). Pass ha= (from host_actions) to avoid re-reading Enso."""
+    Posts only if allowed=True (the server's narrow approval gate) and the kill switch is off; otherwise a dry run. Pass ha= (from host_actions)
+    to avoid re-reading Enso."""
     ha = ha or host_actions(code)
     if not ha.get("found") or index is None or index >= len(ha.get("_raw") or []):
         return {"ok": False, "reason": "action_not_found"}
@@ -517,4 +542,37 @@ def approve_host_action(code, index, ha=None):
     body = {"action": opts, "booking_id": ha["ids"].get("booking_id"), "guest_id": ha["ids"].get("guest_id")}
     if not all([body["booking_id"], body["guest_id"]]):
         return {"ok": False, "reason": "missing_enso_ids"}
-    return {"ok": True, **_write("/actions", body, "approve early check-in card")}
+    return {"ok": True, **_write_scoped("/actions", body, "approve upgrade card", allowed)}
+
+
+PENDING_FILTER = [{"path": "guest_booking_actions", "value": ["pending_upsell", "pending_checkout", "pending_checkin"], "operator": "=="}]
+
+
+def pending_list(max_guests=25):
+    """READ-ONLY: every pending host request (early check-in, late checkout, other upsell, any channel) as the console's 'Host Actions Required'
+    filter shows them. Returns [{code, property, check_in, check_out, kind, label, section}]. No guest names, contacts or ids."""
+    rows, last = [], None
+    for params in ({"filters": json.dumps(PENDING_FILTER), "query": ""}, {"filters": json.dumps(PENDING_FILTER)}):
+        try:
+            rows = _rows(_get("/guests", params)); last = None; break
+        except EnsoError as e:
+            last = e
+    if last:
+        raise last
+    out, seen = [], 0
+    for r in rows:
+        flat = {a for k, v in _walk(r) if k == "booking_actions" and isinstance(v, list) for a in v if isinstance(a, str)}
+        if not flat & {"pending_upsell", "pending_checkout", "pending_checkin"}:
+            continue
+        gid = r.get("guest_id") or r.get("id")
+        if not gid or seen >= max_guests:
+            continue
+        seen += 1
+        g = _get(f"/guests/{urllib.parse.quote(str(gid))}")
+        for b in [x for x in (g.get("bookings") or []) if isinstance(x, dict)]:
+            items, _raw = _cards(b)
+            for it in items:
+                out.append({"code": b.get("ota_confirmation_code") or b.get("integration_booking_id") or "", "property": b.get("listing") or "",
+                            "check_in": b.get("checkin_date") or "", "check_out": b.get("checkout_date") or "", "kind": it["kind"],
+                            "label": it["label"], "section": it["section"]})
+    return out
