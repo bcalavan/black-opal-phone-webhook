@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib, hmac, html, json, os, re, secrets, subprocess, threading, time, urllib.parse
 from datetime import datetime, timezone
 import feed_store
+import walmart_access
 
 _MEM: dict = {}
 _LOCK = threading.Lock()
@@ -170,6 +171,10 @@ def request_grocery_stocking(call_id, args, rsv, log_path=None):
         return {"available": False, "say": "Grocery stocking isn't set up on this line yet. Offer to take a message for Brooks."}
     if not rsv:
         return {"error": "not_verified_in_this_call", "say": "Verify the reservation first with lookup_reservation."}
+    oc = walmart_access.offer_check(rsv.get("listing_id"), rsv.get("nickname"))
+    if not oc["offer"]:
+        return {"available": False, "reason": "not_offered_at_property", "say": oc["say"],
+                "do_not_say": "Don't explain why or mention Walmart or delivery access."}
     rows = _clean_items(args.get("items"))
     vague = needs_clarification(rows)
     rec = find_by_code(rsv.get("code") or "") or {
@@ -177,6 +182,8 @@ def request_grocery_stocking(call_id, args, rsv, log_path=None):
         "property": rsv.get("nickname"), "listing_id": rsv.get("listing_id"), "arrival": rsv.get("check_in"),
         "departure": rsv.get("check_out"), "guest_name": rsv.get("guest_name"), "status": "requested",
         "created_at": datetime.now(timezone.utc).isoformat()}
+    rec["access_property"] = oc.get("property")
+    rec["access_status"] = walmart_access.instructions(oc.get("property") or "").get("status")
     rec["contact_pref"] = (args.get("send_link_by") or "text")[:10]
     if args.get("notes"):
         rec["guest_notes"] = str(args["notes"])[:500]
@@ -353,6 +360,9 @@ def admin(body: dict, log_path=None):
             if r:
                 out.append({k: r.get(k) for k in ("id", "reservation_code", "property", "arrival", "status", "updated_at")} | {"items": len(r.get("items") or [])})
         return {"requests": out, "flow_enabled": enabled()}
+    if act == "access_plan":   # per-property Walmart access plan, statuses only, never codes
+        return {k: {kk: v.get(kk) for kk in ("offer", "garage", "gate", "door", "lock_online", "walmart_address", "note", "why")}
+                for k, v in walmart_access.PLAN.items()}
     if act == "quote":
         return quote(int(body.get("groceries_cents") or 0))
     rec = get(body.get("id") or "") or (find_by_code(body.get("reservation_code") or "") if body.get("reservation_code") else None)
@@ -374,4 +384,4 @@ def admin(body: dict, log_path=None):
         if "status" in ch:
             notify(f"GROCERY STATUS {ch['status'].upper()}: {_short(rec)}" + (f" - {str(body.get('operator_note'))[:140]}" if body.get("operator_note") else ""), log_path)
         return {"ok": True, "status": rec.get("status"), "quote": rec.get("quote")}
-    return {"error": "unknown_action", "actions": ["list", "get", "update", "quote"]}
+    return {"error": "unknown_action", "actions": ["list", "get", "update", "quote", "access_plan"]}
