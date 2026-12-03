@@ -187,7 +187,7 @@ class ToolLevel(unittest.TestCase):
 
     def setUp(self):
         S = self.S
-        S.CALLS.clear()
+        S.CALLS.clear(); S.PREWARM = False
         self.live_calls = []
         S.INDEX.rows, S.INDEX.at = list(ROWS), 10 ** 12          # fresh: no refresh, no network
         S.INDEX.refresh_async = lambda: None

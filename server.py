@@ -36,6 +36,7 @@ TZ = ZoneInfo(os.environ.get('PROPERTY_TZ', 'America/Chicago'))   # all active l
 WIFI_BEFORE_HOURS = 48
 ENSO_URL = re.compile(r"https://guest\.ensoconnect\.com/\?auth=[A-Za-z0-9._~%\-]+")
 MAX_FAILED_LOOKUPS = 5
+PREWARM = os.environ.get("PREWARM_LINKS", "1") == "1"
 CALLS = {}            # call.id -> {"reservation": {...}, "failed": int}
 LOCK = threading.Lock()
 
@@ -284,6 +285,8 @@ def lookup_reservation(call_id, args, caller_number):
                          "check_out": r.get("checkOutDateLocalized"), "strength": stren, "status": r.get("status"),
                          "guest_name": (r.get("guest") or {}).get("fullName") or "", "verified_by": items}
     _slog(evt="lookup", ms=ms, source=source, verified=True, strength=stren, items=items, name_match=pick["name"], n_rows=len(rows))
+    if PREWARM:       # warm the Boarding Pass link history so checkin_help only has to open the pass
+        threading.Thread(target=_prewarm_links, args=(st["reservation"],), daemon=True).start()
     return {
         "verified": True,
         "property": (r.get("listing") or {}).get("nickname") or (r.get("listing") or {}).get("title"),
@@ -607,7 +610,7 @@ def turnover_conflict(rsv, kind):
     """Another confirmed stay at the same listing that touches the same day? (early check-in vs a checkout that day; late checkout vs a check-in that day)."""
     day = (rsv["check_in"] if kind == "early_checkin" else rsv["check_out"])[:10]
     field = "checkOut" if kind == "early_checkin" else "checkIn"
-    flt = [{"field": "listingId", "operator": "$eq", "value": rsv.get("listing_id")}, {"field": "status", "operator": "$eq", "value": "confirmed"},
+    flt = [{"field": "listingId", "operator": "$eq", "value": rsv.get("listing_id")}, {"field": "status", "operator": "$in", "value": ["confirmed", "checked_in"]},
            {"field": field, "operator": "$gte", "value": day + "T00:00:00.000Z"}, {"field": field, "operator": "$lte", "value": day + "T23:59:59.000Z"}]
     res = guesty("GET", f"/v1/reservations?limit=10&fields=_id%20{field}&filters={q(flt)}").get("results", [])
     return [r for r in res if r.get("_id") != rsv["id"]]
@@ -631,6 +634,10 @@ def approve_request(call_id, args):
     kind = (args.get("kind") or "").strip()
     if kind not in enso_client.REQUEST_KINDS:
         return {"ok": False, "reason": "unknown_kind", "allowed": list(enso_client.REQUEST_KINDS)}
+    if kind == "early_checkin":
+        return {"ok": False, "reason": "use_request_early_checkin_approval"}      # the one early check-in path has its own flag and test scope
+    if os.environ.get("GENERIC_APPROVE_ENABLED") != "1":
+        return {"ok": False, "reason": "not_enabled", "say": "I can't approve that myself. I'll take a message for Brooks."}
     rsv, err = _need_strong(call_id)
     if err:
         return err
@@ -768,7 +775,290 @@ def take_message(call_id, args, caller_number):
     return {"saved": True, "tell_caller": "Brooks or the team will get back to you."}
 
 
-ADV_TOOLS = {"check_guest_link": check_guest_link, "guide_checkin_steps": guide_checkin_steps, "get_pending_requests": get_pending_requests,
+# ===================== CHECK-IN HELP (Dec 3): read-only walk-through + early check-in approval (flagged) =====================
+CHANNEL_WORDS = {"sms": "a text message", "email": "an email", "airbnb2": "an Airbnb message", "airbnb": "an Airbnb message",
+                 "homeaway2": "a Vrbo message", "homeaway": "a Vrbo message", "bookingcom": "a Booking.com message",
+                 "booking": "a Booking.com message", "whimstay": "a Whimstay message"}
+FLAGS = []             # recent "flag for the team" items (no codes, no links), newest last; also written to the log and to Render logs
+LINKS = {}             # reservation id -> (time, history, newest link): 10 minute cache, never logged
+LINKS_TTL = 600
+EARLY_CHECKIN_STEPS_MIN = 15
+EARLY_MANUAL_ONLY = ("captains cove",)      # policy: 106 and 114 Captains Cove always need Brooks's manual approval
+
+
+def _fmt_clock(dt):
+    h = dt.hour % 12 or 12
+    return f"{h} {'AM' if dt.hour < 12 else 'PM'}" if dt.minute == 0 else f"{h}:{dt.minute:02d} {'AM' if dt.hour < 12 else 'PM'}"
+
+
+def _fmt_when(iso):
+    try:
+        dt = datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone(TZ)
+    except Exception:
+        return None
+    return f"{dt.strftime('%A, %B')} {dt.day} at {_fmt_clock(dt)}"
+
+
+def _link_history(rsv):
+    """How and when the Boarding Pass link went to the guest, from the Guesty conversation: [(iso time, module type)], plus the newest link
+    (Guesty first, then the stored Enso feed record). Cached 10 minutes. Links are never returned to the model or logged."""
+    hit = LINKS.get(rsv["id"])
+    if hit and time.time() - hit[0] < LINKS_TTL:
+        return hit[1], hit[2]
+    hist, link = [], None
+    f = q([{"field": "reservation._id", "operator": "$eq", "value": rsv["id"]}])
+    convs = guesty("GET", f"/v1/communication/conversations?limit=1&filters={f}").get("data", {}).get("conversations", [])
+    if convs:
+        d = guesty("GET", f"/v1/communication/conversations/{convs[0]['_id']}/posts?limit=50").get("data", [])
+        posts = d.get("posts", []) if isinstance(d, dict) else d
+        for p in sorted(posts, key=lambda x: x.get("createdAt", "")):
+            m = ENSO_URL.findall(json.dumps(p))
+            if m:
+                link = m[-1]
+                hist.append((p.get("createdAt", ""), str((p.get("module") or {}).get("type") or "").lower()))
+    if not link:
+        link = (feed_record(rsv) or {}).get("arrival_url")
+    LINKS[rsv["id"]] = (time.time(), hist, link)
+    return hist, link
+
+
+PASSES = {}            # reservation id -> (time, pass view): 45 second cache so back-to-back tool calls don't re-open the pass (each open takes about 2 s)
+PASS_TTL = 45
+
+
+def _pass(rsv, link, fresh=False):
+    hit = PASSES.get(rsv["id"])
+    if hit and not fresh and time.time() - hit[0] < PASS_TTL:
+        return hit[1]
+    v = enso_client.pass_view(enso_client.auth_from_link(link)) if link else {"reachable": False}
+    if v.get("reachable"):
+        PASSES[rsv["id"]] = (time.time(), v)
+    return v
+
+
+def _early_state(view, std):
+    """accepted: the pass shows a check-in earlier than standard. pending: an early check-in row is bought but the time hasn't moved.
+    not_bought: the row exists but isn't paid. not_found: no early check-in row on the pass (guest may still have paid; Enso login needed to be sure)."""
+    ci, early = view.get("check_in_at"), None
+    for f in view.get("fees") or []:
+        if re.search(r"early", f"{f['name']} {f['category']} {f['product_type']}", re.I) and not re.search(r"late", f["name"], re.I):
+            early = f
+    std_t = None
+    m = re.match(r"(\d{1,2}):(\d{2})", std or "")
+    if m:
+        std_t = (int(m.group(1)), int(m.group(2)))
+    if ci and std_t and (ci.hour, ci.minute) < std_t:
+        return {"state": "accepted", "time_shown": _fmt_clock(ci)}
+    if early:
+        if early["purchased"] or early["status"].lower() in ("paid", "pending", "authorized", "approved", "requested", "purchased"):
+            return {"state": "pending", "time_shown": _fmt_clock(ci) if ci else None}
+        return {"state": "not_bought", "time_shown": _fmt_clock(ci) if ci else None}
+    return {"state": "not_found", "time_shown": _fmt_clock(ci) if ci else None}
+
+
+def _prewarm_links(rsv):
+    try:
+        _link_history(rsv)
+    except Exception:
+        pass
+
+
+def checkin_help(call_id, args):
+    """Check-in help (read-only): how/when the Boarding Pass link was sent, what the guest's own pass shows (is check-in available, which steps
+    are left, the check-in time, early check-in state) and the timing rules. Never returns a code, a link or the Wi-Fi password."""
+    rsv = (CALLS.get(call_id) or {}).get("reservation")
+    if not rsv:
+        return {"ok": False, "reason": "not_verified_in_this_call"}
+    t0 = time.time()
+    try:
+        hist, link = _link_history(rsv)
+    except Exception:
+        hist, link = [], (feed_record(rsv) or {}).get("arrival_url")
+    sent = []
+    for iso, mod in hist:
+        w = _fmt_when(iso)
+        if w:
+            sent.append({"how": CHANNEL_WORDS.get(mod, "a message"), "when": w})
+    out = {"ok": True, "link_sent": sent, "link_found": bool(link)}
+    if sent:
+        by = {}
+        for x in sent:
+            by.setdefault(x["when"], []).append(x["how"])
+        out["link_sent_summary"] = "; ".join(f"{' and '.join(h)} on {w}" for w, h in by.items())
+    view = _pass(rsv, link, fresh=True)
+    now = datetime.now(TZ).replace(tzinfo=None)
+    if not view.get("reachable"):
+        out.update(pass_opened=False, say=("I couldn't open your Boarding Pass from here. " if link else "I can't find a Boarding Pass link on your booking. ") +
+                   "Offer to text a fresh link with send_boarding_pass_link, and ask them what they see on their screen.")
+        _slog(evt="checkin_help", ms=int((time.time() - t0) * 1000), opened=False, sent=len(sent))
+        return out
+    std = view.get("standard_check_in")
+    ci = view.get("check_in_at")
+    if not ci and rsv.get("check_in"):
+        m = re.match(r"(\d{1,2}):(\d{2})", std or "16:00")
+        y, mo, d = (int(x) for x in rsv["check_in"][:10].split("-"))
+        ci = datetime(y, mo, d, int(m.group(1)), int(m.group(2)))
+    early = _early_state(view, std)
+    timing = {"check_in_time": _fmt_clock(ci) if ci else None, "standard_check_in": "4 PM",
+              "steps_appear_at": _fmt_clock(ci - timedelta(minutes=EARLY_CHECKIN_STEPS_MIN)) if ci else None}
+    if ci:
+        mins = (ci - now).total_seconds() / 60
+        timing["minutes_until_check_in"] = int(mins)
+        timing["steps_visible_now"] = mins <= EARLY_CHECKIN_STEPS_MIN
+    out.update(pass_opened=True, check_in_button_available=bool(view.get("check_in_button_available")), why_not=view.get("reason_words"),
+               steps_left=view.get("steps_left"), early_checkin=early, timing=timing,
+               note=("I opened their own Boarding Pass link and can see whether check-in is available, not what their browser shows. "
+                     "The check-in steps appear 15 minutes before the check-in time shown, and their unique secure code only shows a few minutes before check-in "
+                     "(standard check-in is 4 PM). Never read, spell or hint at any code."),
+               next=("Tell them what you see. If steps are left, name them and offer to text the link. If the button should be there but they can't see it, give the "
+                     "refresh / different browser tip. If they paid for early check-in and early_checkin.state is not accepted, call request_early_checkin_approval."))
+    _slog(evt="checkin_help", ms=int((time.time() - t0) * 1000), opened=True, sent=len(sent), early=early["state"], button=out["check_in_button_available"],
+          reason=view.get("reason"))
+    return out
+
+
+def flag_for_team(kind, rsv, detail):
+    """Record an item for Brooks/the team: log line, Render log event, in-memory list (/admin/flags), and a push when NOTIFY_WEBHOOK_URL is set.
+    No codes, no links, no guest contact details."""
+    text = f"PHONE AGENT FLAG {kind}: {rsv.get('nickname')} res ...{str(rsv.get('code'))[-4:]} check-in {rsv.get('check_in')} - {detail}"
+    rec = {"at": datetime.now(timezone.utc).isoformat(), "type": "FLAG", "kind": kind, "reservation_id": rsv.get("id"), "text": text}
+    with LOCK:
+        FLAGS.append({k: rec[k] for k in ("at", "kind", "text")}); del FLAGS[:-50]
+        with open(LOG, "a") as f:
+            f.write(json.dumps(rec) + "\n")
+    _slog(evt="flag", kind=kind, prop=rsv.get("nickname"), res=str(rsv.get("code"))[-4:], detail=detail[:80])
+    url = os.environ.get("NOTIFY_WEBHOOK_URL")
+    if url:
+        subprocess.run(["curl", "-s", "-m", "8", "-X", "POST", url, "-H", "Content-Type: application/json", "--data", json.dumps({"text": text})], capture_output=True)
+    return text
+
+
+def early_checkin_write_ok(rsv, caller):
+    """The ONLY gate for approving an early check-in. Needs ALLOW_WRITES=1 (and no kill switch) AND EARLY_CHECKIN_APPROVE_ENABLED:
+      '0' / unset -> never.  '1' -> every verified guest.
+      'test'      -> supervised test only: EARLY_CHECKIN_TEST_UNTIL (ISO time, UTC) must be in the future, and either the caller ID matches
+                     EARLY_CHECKIN_TEST_CALLER or the reservation's confirmation code equals EARLY_CHECKIN_TEST_RES."""
+    mode = os.environ.get("EARLY_CHECKIN_APPROVE_ENABLED", "0")
+    if mode not in ("1", "test"):
+        return False, "flag_off"
+    if not enso_client.writes_allowed():
+        return False, "writes_off"
+    if mode == "1":
+        return True, "enabled"
+    try:
+        until = datetime.fromisoformat(os.environ.get("EARLY_CHECKIN_TEST_UNTIL", "").replace("Z", "+00:00"))
+        if until.tzinfo is None:
+            until = until.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return False, "test_window_not_set"
+    if datetime.now(timezone.utc) > until:
+        return False, "test_window_closed"
+    tc = norm_phone(os.environ.get("EARLY_CHECKIN_TEST_CALLER", ""))
+    tr = RL.canonical(os.environ.get("EARLY_CHECKIN_TEST_RES", ""))   # compared look-alike safe (O/0 etc.)
+    if tc and len(tc) == 10 and norm_phone(caller) == tc:
+        return True, "test_caller"
+    if tr and RL.skeleton(RL.canonical(rsv.get("code") or "")) == RL.skeleton(tr):
+        return True, "test_reservation"
+    return False, "not_test_scope"
+
+
+def early_checkin_window_open():
+    try:
+        u = datetime.fromisoformat(os.environ.get("EARLY_CHECKIN_TEST_UNTIL", "").replace("Z", "+00:00"))
+        return (u if u.tzinfo else u.replace(tzinfo=timezone.utc)) > datetime.now(timezone.utc)
+    except ValueError:
+        return False
+
+
+FLAGGED_SAY = ("Tell the guest: I've flagged this for the team and they'll confirm your new check-in time. Don't say it's approved. "
+               "Don't transfer unless they're locked out at the home right now; otherwise offer take_message if they want a callback.")
+
+
+def request_early_checkin_approval(call_id, args):
+    """The guest paid for early check-in and it isn't accepted yet. Checks the guest's pass, a same-day checkout at that listing (back-to-back),
+    then approves the early check-in in Enso ONLY when early_checkin_write_ok() allows it; otherwise flags it for the team."""
+    st = CALLS.get(call_id) or {}
+    rsv, caller = st.get("reservation"), st.get("caller", "")
+    if not rsv:
+        return {"ok": False, "reason": "not_verified_in_this_call"}
+    if rsv["strength"] != "strong":
+        return {"ok": False, "reason": "needs_stronger_verification",
+                "say": "For that I need the confirmation code, or you calling from the phone number on the reservation. Ask for one, then look up again."}
+    if rsv.get("status") not in ("confirmed", "checked_in"):
+        return {"ok": False, "reason": "reservation_not_active"}
+    t0 = time.time()
+    try:
+        _hist, link = _link_history(rsv)
+    except Exception:
+        link = (feed_record(rsv) or {}).get("arrival_url")
+    from concurrent.futures import ThreadPoolExecutor
+    manual = any(w in (rsv.get("nickname") or "").lower() for w in EARLY_MANUAL_ONLY)
+    with ThreadPoolExecutor(2) as ex:      # open the pass and check for a same-day checkout at the same time
+        fv = ex.submit(_pass, rsv, link)
+        fc = ex.submit(lambda: [] if manual else turnover_conflict(rsv, "early_checkin"))
+        view, conflict = fv.result(), fc.result()
+    early = _early_state(view, view.get("standard_check_in")) if view.get("reachable") else {"state": "unknown"}
+    out = {"ok": True, "early_checkin": early, "approved": False, "flagged": False}
+    if early["state"] == "accepted":
+        out.update(already_approved=True, say=f"It's already approved. Ask them to refresh the Boarding Pass link (or open it in another browser) and tell you the check-in time they see. Their pass shows {early.get('time_shown')}.")
+        return out
+    if early["state"] == "not_bought":
+        out.update(ok=False, reason="early_checkin_not_paid", say="I don't see a paid early check-in on the booking. They can request it in the Boarding Pass under Upgrades; approval depends on the cleaning schedule. Never promise it.")
+        return out
+    if not _in_window(rsv):
+        flag_for_team("early_checkin", rsv, "guest asked outside the 48-hour window; needs a human")
+        out.update(flagged=True, reason="outside_stay_window", say=FLAGGED_SAY)
+        return out
+    if manual or conflict:
+        why = "Captains Cove early check-in needs Brooks's manual approval" if manual else "another stay checks out at this home on the arrival day (back-to-back)"
+        flag_for_team("early_checkin", rsv, why + f"; pass early state: {early['state']}")
+        out.update(flagged=True, reason="manual_only" if manual else "back_to_back", say=FLAGGED_SAY)
+        return out
+    allowed, why = early_checkin_write_ok(rsv, caller)
+    if not allowed:
+        flag_for_team("early_checkin", rsv, f"no back-to-back found, ready for approval in Enso (auto-approve off: {why}); pass early state: {early['state']}")
+        out.update(flagged=True, reason=f"approval_off_{why}", say=FLAGGED_SAY)
+        _slog(evt="early_checkin", result="flagged", why=why, ms=int((time.time() - t0) * 1000))
+        return out
+    if not enso_client.configured():
+        flag_for_team("early_checkin", rsv, "approval enabled but the Enso login is not set on the server")
+        out.update(flagged=True, reason="enso_login_missing", say=FLAGGED_SAY)
+        return out
+    if recent("approve_request", rsv["id"]) >= APPROVE_MAX_PER_RES_24H:
+        flag_for_team("early_checkin", rsv, "approval already attempted today")
+        out.update(flagged=True, reason="rate_limited", say=FLAGGED_SAY)
+        return out
+    try:
+        p = enso_client.pending_requests(rsv.get("code"))
+        if not p.get("found") or "pending_checkin" not in p.get("pending", []):
+            flag_for_team("early_checkin", rsv, "no pending early check-in request found in Enso")
+            out.update(flagged=True, reason="nothing_pending_in_enso", say=FLAGGED_SAY)
+            return out
+        r = enso_client.approve_request("early_checkin", p.get("ids") or {})
+    except enso_client.EnsoError as e:
+        flag_for_team("early_checkin", rsv, f"Enso approval failed ({e.code})")
+        out.update(flagged=True, reason=f"enso_error_{e.code}", say=FLAGGED_SAY)
+        _slog(evt="early_checkin", result="enso_error", code=e.code)
+        return out
+    dry = bool(r.get("dry_run", True)) or not r.get("ok")
+    alert("approve_request", rsv, "early_checkin" + (" (dry)" if dry else ""), dry)
+    if dry:
+        flag_for_team("early_checkin", rsv, "approval did not go through")
+        out.update(flagged=True, reason="not_approved", say=FLAGGED_SAY)
+        return out
+    time.sleep(2)
+    v2 = _pass(rsv, link, fresh=True)
+    e2 = _early_state(v2, v2.get("standard_check_in")) if v2.get("reachable") else {"state": "unknown"}
+    _slog(evt="early_checkin", result="approved", shown=e2["state"], ms=int((time.time() - t0) * 1000))
+    out.update(approved=True, early_checkin=e2, check_in_time_shown=e2.get("time_shown"),
+               say="Approved. Ask them to refresh the Boarding Pass link (or open it in another browser) and tell you the new check-in time they see. "
+                   + ("My view of their pass shows it updated." if e2["state"] == "accepted" else "Mine may not have updated yet, so ask what they see."))
+    return out
+
+
+
+ADV_TOOLS = {"checkin_help": checkin_help, "request_early_checkin_approval": request_early_checkin_approval,
+             "check_guest_link": check_guest_link, "guide_checkin_steps": guide_checkin_steps, "get_pending_requests": get_pending_requests,
              "approve_request": approve_request, "diagnose_door_code": diagnose_door_code, "remote_unlock": remote_unlock, "send_backup_code": send_backup_code}
 
 
@@ -1029,7 +1319,7 @@ class H(BaseHTTPRequestHandler):
         self._send(200, {"ok": True, "send_enabled": SEND_ENABLED})
 
     def do_POST(self):
-        if self.path in ("/admin/kill", "/admin/status", "/admin/resume"):
+        if self.path in ("/admin/kill", "/admin/status", "/admin/resume", "/admin/flags"):
             adm = os.environ.get("ADMIN_SECRET", "")
             if not adm or not hmac.compare_digest(self.headers.get("X-Admin-Secret", ""), adm):
                 return self._send(401, {"error": "unauthorized"})
@@ -1037,7 +1327,13 @@ class H(BaseHTTPRequestHandler):
                 enso_client.KILLED["on"] = True
             elif self.path == "/admin/resume":
                 enso_client.KILLED["on"] = False
-            return self._send(200, {"killed": enso_client.KILLED["on"], "lock_tools_on": lock_tools_on(), "writes_allowed": enso_client.writes_allowed(), "feed": feed_store.status()})
+            if self.path == "/admin/flags":
+                return self._send(200, {"flags": list(FLAGS)})
+            return self._send(200, {"killed": enso_client.KILLED["on"], "lock_tools_on": lock_tools_on(), "writes_allowed": enso_client.writes_allowed(),
+                                    "feed": feed_store.status(), "enso_configured": enso_client.configured(),
+                                    "notify_configured": bool(os.environ.get("NOTIFY_WEBHOOK_URL")),
+                                    "early_checkin_mode": os.environ.get("EARLY_CHECKIN_APPROVE_ENABLED", "0"),
+                                    "early_checkin_test_window_open": early_checkin_window_open(), "flags": len(FLAGS)})
         if urllib.parse.urlparse(self.path).path == "/grocery-form":
             return self._grocery_form("POST")
         if self.path == "/stripe-webhook":
@@ -1077,6 +1373,7 @@ class H(BaseHTTPRequestHandler):
             return self._send(200, {})
         if t == "tool-calls":
             results = []
+            CALLS.setdefault(call_id, {"reservation": None, "failed": 0})["caller"] = caller
             for tc in msg.get("toolCallList", []):
                 fn = tc.get("function") or {}; name = fn.get("name") or tc.get("name")
                 a = fn.get("arguments") or tc.get("arguments") or tc.get("parameters") or {}

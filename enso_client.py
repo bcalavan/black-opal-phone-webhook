@@ -408,3 +408,56 @@ def listing_wifi(queries, match_any):
             if w:
                 return w
     return None
+
+
+# ======================= BOARDING PASS VIEW (Dec 3, read-only, no login) =======================
+_VERIF_NAMES = {"traveler_input": "guest count", "details": "guest details", "id_upload": "ID upload", "agreement": "rental agreement"}
+_REASON_WORDS = {"checkin_too_early": "check-in isn't open yet",
+                 "verification_pending": "the check-in steps aren't finished",
+                 "unpaid": "a payment step isn't finished"}
+_MONTHS = {m: i for i, m in enumerate(["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], 1)}
+
+
+def _parse_pass_when(text):
+    """'Dec 4, 2026 @ 16:00' -> naive datetime (property local time), or None."""
+    m = re.search(r"([A-Za-z]{3})[a-z]*\.? (\d{1,2}), (\d{4}) @ (\d{1,2}):(\d{2})", text or "")
+    if not m or m.group(1).lower() not in _MONTHS:
+        return None
+    from datetime import datetime
+    return datetime(int(m.group(3)), _MONTHS[m.group(1).lower()], int(m.group(2)), int(m.group(4)), int(m.group(5)))
+
+
+def pass_view(auth_token):
+    """What the guest's own Boarding Pass shows, from the same plain GET the guest page makes (no Enso login). Structure only:
+    why check-in isn't available, which verification steps are left, the check-in time shown, and the upgrade rows (name, category,
+    purchased flag, status). NEVER returns the Wi-Fi password, door/gate codes, links or step text. May set the 'Boarding Pass Opened'
+    tag (accepted by Brooks)."""
+    if os.environ.get("ENSO_PROVIDER") == "stub":
+        return dict(_stub().get("view", {}).get(auth_token or "", {"reachable": False}))
+    try:
+        url = f"{API}/keycard?" + urllib.parse.urlencode({"auth": auth_token})
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "BlackOpalPhoneAgent/1.0"}), timeout=15) as r:
+            d = json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        return {"reachable": False, "http": e.code}
+    except Exception:
+        return {"reachable": False}
+    c = d.get("components") or {}
+    cv = c.get("completed_verification") or {}
+    left = [n for k, n in _VERIF_NAMES.items() if k in cv and cv[k] is False]
+    reason = c.get("cannot_checkin_reason") or None
+    listing, booking = c.get("listing") or {}, c.get("booking") or {}
+    fees = []
+    for f in c.get("fees") or []:
+        if isinstance(f, dict):
+            fees.append({"name": re.sub(r"\d{4,}", "#", str(f.get("name") or ""))[:80], "category": str(f.get("category_name") or "")[:60],
+                         "product_type": str(f.get("product_type") or "")[:30], "purchased": bool(f.get("purchased")),
+                         "status": str(f.get("status") or "")[:30]})
+    steps = c.get("checkin")
+    return {"reachable": True, "reason": reason, "reason_words": _REASON_WORDS.get(reason or "", reason),
+            "steps_left": left, "verification_complete": not left,
+            "check_in_button_available": bool(not reason and not left and booking.get("status") in (None, "confirmed", "checked_in")),
+            "checkin_steps_visible": bool(steps), "booking_status": booking.get("status"),
+            "check_in_at": _parse_pass_when(booking.get("value") if "check" in str(booking.get("label", "")).lower() else ""),
+            "standard_check_in": str(listing.get("checkin_time") or ""), "standard_check_out": str(listing.get("checkout_time") or ""),
+            "fees": fees}
