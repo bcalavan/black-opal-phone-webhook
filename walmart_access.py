@@ -1,7 +1,7 @@
 """Walmart+ InHome access plan per property (Brooks t285u, Dec 3 2026). NO CODE VALUES LIVE IN THIS FILE.
 
 Rules:
- * San Luis condo: grocery stocking is NOT offered (Walmart can't get in). Dirk declines and suggests local stores.
+ * San Luis condo: grocery stocking is NOT offered (condo management office controls access; a fob is needed for the secured entrance doors). Dirk declines and suggests local stores.
  * Garage-entry homes (2312 Enfield, 10 Glassier, and any home whose boarding pass says entry is through the garage): myQ linked to
    Walmart InHome (one-time geofenced garage access). If an opener isn't myQ, Walmart's keypad entry with the garage keypad code is
    the fallback.
@@ -23,7 +23,7 @@ import august_client
 # Static plan. lock_status as read (read-only) Thu Dec 3, 2026 ~3:55 AM CT via /home/box/shared/august/lock_status.py.
 PLAN = {
     "San Luis Galveston": {"offer": False, "decline_store": "Kroger, 5730 Seawall Blvd, Galveston (409) 741-8580",
-                           "why": "Condo: fob-only building and garage gates; Walmart can't get in."},
+                           "why": "Condo management office controls access; a fob is needed for the secured entrance doors, so Walmart can't get in."},
     "106 Captains Cove": {"offer": True, "garage": None, "gate": "boarding_pass", "door": "august_walmart",
                           "locks": ["106 Captains cove", "106 Captains Cove Back Door"], "lock_online": True,
                           "note": "Main lock battery critical (10%); back door 28%."},
@@ -62,8 +62,9 @@ def offer_check(listing_id, nickname):
     p = PLAN.get(prop or "")
     if p and not p["offer"]:
         return {"offer": False, "property": prop,
-                "say": "I'm sorry, we're not able to offer grocery stocking at this property. The closest grocery store is "
-                       + p["decline_store"] + ". There's plenty nearby to grab what you like when you arrive."}
+                "say": "I'm so sorry, we can't offer grocery stocking at the San Luis. The condo management office controls access, "
+                       "and a fob is needed to get through the secured entrance doors. The closest grocery store is "
+                       + p["decline_store"] + ", and there's plenty nearby to grab what you like when you arrive."}
     return {"offer": True, "property": prop, "known": bool(p)}
 
 
