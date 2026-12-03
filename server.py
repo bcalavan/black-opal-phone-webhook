@@ -3,7 +3,7 @@
 
 Handles Vapi server messages (POST /vapi):
   tool-calls         -> lookup_reservation, send_boarding_pass_link, take_message
-  end-of-call-report -> appends a call record to messages.jsonl
+  end-of-call-report -> appends a call record to messages.jsonl (redacted pre-transfer transcript, summary, forwarded_to_answerpoint flag; also encrypted to Upstash as call_learn:<id> when the feed store is configured)
 Everything else is acknowledged and ignored.
 
 Run locally for testing only:
@@ -643,6 +643,142 @@ ADV_TOOLS = {"check_guest_link": check_guest_link, "guide_checkin_steps": guide_
              "approve_request": approve_request, "diagnose_door_code": diagnose_door_code, "remote_unlock": remote_unlock, "send_backup_code": send_backup_code}
 
 
+
+def redact_learning(text):
+    """Strip phones, emails, URLs and code-like digit runs before a transcript is stored for learning."""
+    t = text or ""
+    t = re.sub(r"https?://\S+", "[link]", t)
+    t = re.sub(r"[\w.+-]+@[\w-]+\.[\w.-]+", "[email]", t)
+    t = re.sub(
+        r"(?i)\b(code|passcode|password|pass word|pin|combination|wi-?fi(?: password)?|network)\b[^.\n]{0,40}?\b([A-Za-z0-9#*!@-]{3,})",
+        r"\1 [redacted]",
+        t,
+    )
+    t = re.sub(r"\+?\d[\d\-\s().]{6,}\d", "[number]", t)
+    t = re.sub(r"\S*\d{3,}\S*", "[number]", t)
+    return t
+
+
+def _caller_last4(number):
+    d = re.sub(r"\D", "", number or "")
+    return d[-4:] if len(d) >= 4 else ""
+
+
+def transcript_of(msg):
+    art = msg.get("artifact") or {}
+    t = art.get("transcript") or msg.get("transcript") or ""
+    if isinstance(t, str) and t.strip():
+        return t
+    parts = []
+    for m in list(art.get("messages") or []) + list(msg.get("messages") or []):
+        role = m.get("role") or m.get("type") or ""
+        content = m.get("content") or m.get("message") or ""
+        if isinstance(content, list):
+            bits = []
+            for x in content:
+                if isinstance(x, dict):
+                    bits.append(str(x.get("text") or x.get("content") or ""))
+                else:
+                    bits.append(str(x))
+            content = " ".join(bits)
+        if str(content).strip():
+            parts.append(f"{role}: {content}".strip())
+    return "\n".join(parts)
+
+
+def _tool_names_in(msg):
+    names = []
+    art = msg.get("artifact") or {}
+    blobs = list(art.get("messages") or []) + list(msg.get("messages") or []) + list(art.get("toolCalls") or [])
+    for m in blobs:
+        if not isinstance(m, dict):
+            continue
+        for tc in m.get("toolCalls") or m.get("tool_calls") or m.get("toolCallList") or []:
+            n = ((tc.get("function") or {}).get("name")) or tc.get("name")
+            if n:
+                names.append(n)
+        n = ((m.get("function") or {}).get("name")) or m.get("name")
+        if n:
+            names.append(n)
+    return names
+
+
+def forwarded_to_answerpoint(msg, transcript=""):
+    if "transfer_to_answerpoint" in _tool_names_in(msg):
+        return True
+    summary = ((msg.get("analysis") or {}).get("summary") or "")
+    blob = " ".join([transcript or "", summary, msg.get("endedReason") or ""]).lower().replace(" ", "_")
+    if "forwarded_to_answerpoint" in blob:
+        return True
+    art = msg.get("artifact") or {}
+    raw = json.dumps({"messages": art.get("messages"), "toolCalls": art.get("toolCalls")}, default=str).lower()
+    return "transfer_to_answerpoint" in raw
+
+
+_CUTS = (
+    re.compile(r"(?i)let me connect you to our answering service"),
+    re.compile(r"(?i)i couldn't reach brooks just now\.\s*let me connect you"),
+)
+
+
+def pre_transfer_transcript(transcript):
+    """Keep the transcript up to the line that hands the caller to the answering service."""
+    if not transcript:
+        return ""
+    ends = []
+    for rx in _CUTS:
+        m = rx.search(transcript)
+        if not m:
+            continue
+        nl = transcript.find("\n", m.end())
+        if nl >= 0:
+            ends.append(nl)
+            continue
+        stop = re.search(r"[.!?]", transcript[m.end():])
+        ends.append(m.end() + (stop.end() if stop else 0))
+    if not ends:
+        return transcript
+    return transcript[: min(ends)].rstrip()
+
+
+def persist_learning(rec):
+    """Best-effort encrypted Upstash write so the record survives a free-plan restart. Never throws."""
+    if not feed_store.external_ready():
+        return False
+    try:
+        cid = re.sub(r"[^A-Za-z0-9-]", "", rec.get("call_id") or "unknown") or "unknown"
+        blob = feed_store._enc().encrypt(json.dumps(rec).encode()).decode()
+        feed_store._redis(["SET", "call_learn:" + cid, blob, "EX", 45 * 86400])
+        return True
+    except Exception:
+        return False
+
+
+def build_eoc_record(msg, call_id, caller=""):
+    transcript = transcript_of(msg)
+    flagged = forwarded_to_answerpoint(msg, transcript)
+    kept = pre_transfer_transcript(transcript) if flagged else transcript
+    rec = {
+        "at": datetime.now(timezone.utc).isoformat(),
+        "call_id": call_id,
+        "type": "end-of-call-report",
+        "ended_reason": msg.get("endedReason"),
+        "summary": (msg.get("analysis") or {}).get("summary"),
+        "success": (msg.get("analysis") or {}).get("successEvaluation"),
+        "forwarded_to_answerpoint": flagged,
+        "pre_transfer_transcript": redact_learning(kept)[:20000],
+        "caller_last4": _caller_last4(caller),
+        "started_at": (msg.get("call") or {}).get("startedAt") or msg.get("startedAt"),
+    }
+    if flagged:
+        rec["email_match_hint"] = (
+            "AnswerPoint alert emails use subjects like 'AnswerPoint - URGENT' or 'AnswerPoint - INQUIRY'; "
+            "match later by call time (America/Chicago) and caller last 4."
+        )
+    return rec
+
+
+
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a):  # keep stdout clean of PII
         pass
@@ -695,22 +831,31 @@ class H(BaseHTTPRequestHandler):
                 rows = enso_client.guest_rows_for(code)
                 res["rows"] = len(rows)
                 row = rows[0] if rows else None
+                gid = (row or {}).get("guest_id") or (row or {}).get("id")
+                elid = (row or {}).get("booking_listing")
+                detail, lcont = None, None
+                if gid:
+                    try:
+                        detail = enso_client._get(f"/guests/{urllib.parse.quote(str(gid))}")
+                    except enso_client.EnsoError as e:
+                        res["detail_err"] = e.code
+                if elid:
+                    try:
+                        lcont = enso_client._get("/listings/content", {"listing_id": elid})
+                    except enso_client.EnsoError as e:
+                        res["listing_err"] = e.code
                 if mode == "probe":
                     res["row_shape"] = enso_client.shape_paths(row) if row else []
-                link = enso_client.find_pass_link(row) if row else None
-                w = enso_client.wifi_in(row) if row else None
-                names = [str(it.get(k) or "").strip() for k in ("map_name", "nickname", "title", "address")]
-                if not w:
-                    w = enso_client.listing_wifi(names, [x.lower() for x in names[:2] if x])
-                    if mode == "probe" and not w:
-                        res["listing_probe"] = {}
-                        for q in names[:3]:
-                            if q:
-                                try:
-                                    pg = enso_client._rows(enso_client._get("/listings/content", {"query": q}))
-                                    res["listing_probe"][q[:12]] = {"pages": len(pg), "shape": enso_client.shape_paths(pg[0], 40) if pg else []}
-                                except enso_client.EnsoError as e:
-                                    res["listing_probe"][q[:12]] = {"error": e.code}
+                    res["detail_shape"] = enso_client.shape_paths(detail, 120) if detail else []
+                    res["listing_shape"] = [x for x in enso_client.shape_paths(lcont, 400) if re.search(r"wifi|policy", x)] if lcont else []
+                link = None
+                for src in (row, detail):
+                    link = link or (enso_client.find_pass_link(src) if src else None)
+                hint = str(it.get("link_hint") or "")
+                if not link and re.match(r"^https://[A-Za-z0-9.-]*ensoconnect\.com/", hint):
+                    link = hint
+                    res["link_from_hint"] = True
+                w = enso_client.wifi_in(lcont) if lcont else None
                 res["link"], res["wifi"] = bool(link), bool(w)
                 if mode == "enrich" and (link or w):
                     rec = feed_store.get(code)
@@ -788,9 +933,8 @@ class H(BaseHTTPRequestHandler):
                     results.append({"toolCallId": tc["id"], "error": f"tool failed ({type(e).__name__})"})
             return self._send(200, {"results": results})
         if t == "end-of-call-report":
-            rec = {"at": datetime.now(timezone.utc).isoformat(), "call_id": call_id, "type": "end-of-call-report",
-                   "ended_reason": msg.get("endedReason"), "summary": (msg.get("analysis") or {}).get("summary"),
-                   "success": (msg.get("analysis") or {}).get("successEvaluation")}
+            rec = build_eoc_record(msg, call_id, caller)
+            rec["learning_persisted"] = persist_learning(rec)
             with LOCK, open(LOG, "a") as f:
                 f.write(json.dumps(rec) + "\n")
             CALLS.pop(call_id, None)
