@@ -1765,8 +1765,13 @@ def _rsv_from_code(code):
     c = (code or "").strip()
     if len(c) < 6:
         return None
-    flt = [{"field": "confirmationCode", "operator": "$contains", "value": c}]
-    rows = _g_rows(f"/v1/reservations?limit=5&fields={RES_FIELDS_Q}&filters={q(flt)}")
+    rows = []
+    for val in list(dict.fromkeys(RL.code_query_values(c) + [c]))[:6]:      # same spellings the phone lookup tries (Guesty's contains is picky about the HA- prefix)
+        flt = [{"field": "confirmationCode", "operator": "$contains", "value": val}]
+        rows = _g_rows(f"/v1/reservations?limit=5&fields={RES_FIELDS_Q}&filters={q(flt)}")
+        rows = [r for r in rows if RL.skeleton(RL.canonical(r.get("confirmationCode") or "")) == RL.skeleton(RL.canonical(c))]
+        if rows:
+            break
     rows = [r for r in rows if RL.skeleton(RL.canonical(r.get("confirmationCode") or "")) == RL.skeleton(RL.canonical(c))]
     if len(rows) != 1:
         return None
