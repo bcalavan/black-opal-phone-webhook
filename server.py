@@ -99,6 +99,48 @@ def full_name_matches(said, on_file):
     return a[0] in _tokens(on_file) and a[-1] in _tokens(on_file)
 
 
+# What Dirk says aloud for each home: the street address from the Guesty listing (street + unit), never the listing nickname, no city/state/zip.
+# Built from Guesty listing addresses on Dec 3, 2026. 106 is spoken as "106 Captains Cove" (its Guesty street is the 4900 RM 2147 mailing address).
+_MLK = "1701 East Martin Luther King Junior Boulevard"
+SPOKEN_ADDRESS = {
+    "67c72523cc407c0016d2bd53": "5220 Seawall Boulevard",                 # SEA5220
+    "67c725143985db0013d4d153": "113 Village Point Drive",                # VIL113
+    "67c7252d190fe10012fd00b0": "305 Village Point Drive",                # VIL305
+    "67c725295ae7d0001ab4f474": "305 Village Point Drive",
+    "67c8a0324343240012b3afb6": "305 Village Point Drive",
+    "6ac924bb01907b00227e1ed4": _MLK + ", Units 108 and 109",             # MLK 108 & 109 combined
+    "69d6f54caafb260014bdb407": _MLK + ", Unit 108",
+    "69d6f54dc00b6500141ad0ad": _MLK + ", Unit 109",
+    "67c72500d30349001244f7db": _MLK + ", Unit 108",                      # old EAS1701 listings
+    "67c7250dd739fe00189cffcb": _MLK + ", Unit 109",
+    "67c724f23985db0013d4cd1e": _MLK + ", Unit 202",
+    "67c724f8341e7000127ab7b8": _MLK + ", Unit 201",
+    "67c7253273ad98001942ca27": _MLK + ", Units 201 and 202",
+    "6ad9250e2601d60013a8d214": "114 Captains Cove",
+    "67c72538d739fe00189d0217": "106 Captains Cove",
+    "67c724e91d0ce7001642fb78": "2312 Enfield Road, Unit 1",
+    "67c7251c2fd71b00123181a4": "1193 Comal Street",
+    "67c725063ac3080011d1af30": "10 Glassier Lane",
+}
+_NICK_UNIT = re.compile(r"\b(10[89]|20[0-9])\b")
+
+
+def spoken_address(listing_id, nickname=None, live=False):
+    """Street address (with unit) to say aloud. Table first; then the Guesty listing street (+ unit from the nickname); None if unknown."""
+    a = SPOKEN_ADDRESS.get(listing_id)
+    if a or not live:      # the call path never waits on Guesty for this
+        return a
+    try:
+        r = _g_rows(f"/v1/listings/{listing_id}?fields=address.street%20address.unit") if listing_id else []
+        st = ((r[0].get("address") or {}).get("street") or "").strip() if r else ""
+    except Exception:
+        st = ""
+    if not st:
+        return None
+    m = _NICK_UNIT.search(nickname or "")
+    return f"{st}, Unit {m.group(1)}" if m else st
+
+
 RES_FIELDS = ("_id status confirmationCode listingId checkInDateLocalized checkOutDateLocalized source guestsCount "
               "guest.fullName guest.phone guest.email listing.nickname listing.title")
 RES_FIELDS_Q = urllib.parse.quote(RES_FIELDS)
@@ -290,7 +332,8 @@ def lookup_reservation(call_id, args, caller_number):
         threading.Thread(target=_prewarm_links, args=(st["reservation"],), daemon=True).start()
     return {
         "verified": True,
-        "property": (r.get("listing") or {}).get("nickname") or (r.get("listing") or {}).get("title"),
+        "property": spoken_address(r.get("listingId"), (r.get("listing") or {}).get("nickname")) or "the home they booked",
+        "property_say_this_way": "Say the street address in `property` (with the unit), never a listing nickname like 'MLK 109', and never the city, state or zip.",
         "check_in": r.get("checkInDateLocalized"),
         "check_out": r.get("checkOutDateLocalized"),
         "channel": r.get("source"),

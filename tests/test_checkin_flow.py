@@ -480,5 +480,23 @@ class EventsAndAdmin(Base):
             self.assertIsNone(S._rsv_from_code("HA-OkFT36z"))
 
 
+class SpokenAddress(unittest.TestCase):
+    def test_table_addresses_have_unit_and_no_city_zip(self):
+        self.assertEqual(S.spoken_address("69d6f54dc00b6500141ad0ad", "MLK 109"), "1701 East Martin Luther King Junior Boulevard, Unit 109")
+        self.assertEqual(S.spoken_address("6ac924bb01907b00227e1ed4", "MLK 108 & 109"), "1701 East Martin Luther King Junior Boulevard, Units 108 and 109")
+        self.assertEqual(S.spoken_address("67c72538d739fe00189d0217", "Captain Cove"), "106 Captains Cove")
+        self.assertEqual(S.spoken_address("6ad9250e2601d60013a8d214", "114 Captains Cove"), "114 Captains Cove")
+        for v in S.SPOKEN_ADDRESS.values():
+            for bad in ("Austin", "TX", "Texas", "78", "CO ", "Colorado", "Galveston", "MLK", "Horseshoe"):
+                self.assertNotIn(bad, v)
+
+    def test_unknown_listing_falls_back_to_guesty_street_plus_unit(self):
+        with mock.patch.object(S, "_g_rows", lambda path: [{"address": {"street": "9 Test Road"}}]):
+            self.assertEqual(S.spoken_address("new", "MLK 202", live=True), "9 Test Road, Unit 202")
+            self.assertEqual(S.spoken_address("new", "Other", live=True), "9 Test Road")
+        with mock.patch.object(S, "_g_rows", lambda path: []):
+            self.assertIsNone(S.spoken_address("new", "Other", live=True))
+
+
 if __name__ == "__main__":
     unittest.main()
