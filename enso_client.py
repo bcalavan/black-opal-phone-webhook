@@ -411,7 +411,7 @@ def listing_wifi(queries, match_any):
 
 
 # ======================= BOARDING PASS VIEW (Dec 3, read-only, no login) =======================
-_VERIF_NAMES = {"traveler_input": "guest count", "details": "guest details", "id_upload": "ID upload", "agreement": "rental agreement"}
+_VERIF_NAMES = {"traveler_input": "guest count", "details": "guest details", "id_upload": "photo I.D. upload", "agreement": "rental agreement"}
 _REASON_WORDS = {"checkin_too_early": "check-in isn't open yet",
                  "verification_pending": "the check-in steps aren't finished",
                  "unpaid": "a payment step isn't finished"}
@@ -590,7 +590,29 @@ _SECRET_KEY = re.compile(r"pass|code|lock|secret|token|pin\b|key|wifi|ssid|netwo
 def listing_content_safe(query, max_pages=6):
     """READ-ONLY: Enso listing guide text (/listings/content) for a listing, flattened to [{page, items:[{path, text}]}]. Keys that look like codes, lock/door/gate,
     Wi-Fi or secrets are dropped, and so are any values with a long digit run or 'code' wording. Used offline to build the per-property knowledge file."""
-    pages = _rows(_get("/listings/content", {"query": query}))[:max_pages]
+    pages, info = [], {}
+    try:
+        pages = _rows(_get("/listings/content", {"query": query}))[:max_pages]
+    except EnsoError as ex:
+        info["content_query_error"] = ex.code
+        lst = _get("/listings", {"query": query})
+        rows = _rows(lst)
+        info["listing_rows"] = len(rows)
+        info["listing_row_keys"] = sorted(rows[0].keys())[:30] if rows and isinstance(rows[0], dict) else []
+        for r in rows[:max_pages]:
+            lid = r.get("listing_id") or r.get("id") or r.get("_id")
+            if not lid:
+                continue
+            try:
+                c = _get("/listings/content", {"listing_id": lid})
+            except EnsoError as ex2:
+                info["content_id_error"] = ex2.code
+                continue
+            c = dict(c) if isinstance(c, dict) else {"content": c}
+            c.setdefault("nickname", r.get("nickname") or r.get("name") or r.get("title") or "")
+            c.setdefault("listing_row", {k: v for k, v in r.items() if isinstance(v, (str, int, float)) and not _SECRET_KEY.search(k)})
+            pages.append(c)
+    LAST_META["listing_content"] = info
     out = []
     for pg in pages:
         items = []

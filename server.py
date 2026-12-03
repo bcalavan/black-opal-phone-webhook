@@ -99,34 +99,38 @@ def full_name_matches(said, on_file):
     return a[0] in _tokens(on_file) and a[-1] in _tokens(on_file)
 
 
-# What Dirk says aloud for each home: the street address from the Guesty listing (street + unit), never the listing nickname, no city/state/zip.
-# Built from Guesty listing addresses on Dec 3, 2026. 106 is spoken as "106 Captains Cove" (its Guesty street is the 4900 RM 2147 mailing address).
-_MLK = "1701 East Martin Luther King Junior Boulevard"
-SPOKEN_ADDRESS = {
-    "67c72523cc407c0016d2bd53": "5220 Seawall Boulevard",                 # SEA5220
-    "67c725143985db0013d4d153": "113 Village Point Drive",                # VIL113
-    "67c7252d190fe10012fd00b0": "305 Village Point Drive",                # VIL305
-    "67c725295ae7d0001ab4f474": "305 Village Point Drive",
-    "67c8a0324343240012b3afb6": "305 Village Point Drive",
-    "6ac924bb01907b00227e1ed4": _MLK + ", Units 108 and 109",             # MLK 108 & 109 combined
-    "69d6f54caafb260014bdb407": _MLK + ", Unit 108",
-    "69d6f54dc00b6500141ad0ad": _MLK + ", Unit 109",
-    "67c72500d30349001244f7db": _MLK + ", Unit 108",                      # old EAS1701 listings
-    "67c7250dd739fe00189cffcb": _MLK + ", Unit 109",
-    "67c724f23985db0013d4cd1e": _MLK + ", Unit 202",
-    "67c724f8341e7000127ab7b8": _MLK + ", Unit 201",
-    "67c7253273ad98001942ca27": _MLK + ", Units 201 and 202",
-    "6ad9250e2601d60013a8d214": "114 Captains Cove",
-    "67c72538d739fe00189d0217": "106 Captains Cove",
-    "67c724e91d0ce7001642fb78": "2312 Enfield Road, Unit 1",
-    "67c7251c2fd71b00123181a4": "1193 Comal Street",
-    "67c725063ac3080011d1af30": "10 Glassier Lane",
+# What Dirk says aloud for each home (t314u): house number + short street, no street type, "MLK" for Martin Luther King, unit when there is one, no city/state/zip.
+# Never a Guesty/Enso nickname or tag. The full address (street type, city, state, zip) is for shipping details, directions or when the guest asks for it.
+_MLK_FULL = "1701 East Martin Luther King Jr Boulevard"
+_MLK_ZIP = "Austin, TX 78702"
+_HOMES = {      # listing id -> (spoken_name, full_address)
+    "67c72523cc407c0016d2bd53": ("5220 Seawall", "5220 Seawall Boulevard, Galveston, TX 77551 (San Luis Resort; the unit door is labeled 1532/33)"),
+    "67c725143985db0013d4d153": ("113 Village Point", "113 Village Point Drive, Breckenridge, CO 80424"),
+    "67c7252d190fe10012fd00b0": ("305 Village Point", "305 Village Point Drive, Breckenridge, CO 80424"),
+    "67c725295ae7d0001ab4f474": ("305 Village Point", "305 Village Point Drive, Breckenridge, CO 80424"),
+    "67c8a0324343240012b3afb6": ("305 Village Point", "305 Village Point Drive, Breckenridge, CO 80424"),
+    "6ac924bb01907b00227e1ed4": ("1701 MLK Units 108 and 109", f"{_MLK_FULL}, Units 108 and 109, {_MLK_ZIP}"),
+    "69d6f54caafb260014bdb407": ("1701 MLK Unit 108", f"{_MLK_FULL}, Unit 108, {_MLK_ZIP}"),
+    "69d6f54dc00b6500141ad0ad": ("1701 MLK Unit 109", f"{_MLK_FULL}, Unit 109, {_MLK_ZIP}"),
+    "67c72500d30349001244f7db": ("1701 MLK Unit 108", f"{_MLK_FULL}, Unit 108, {_MLK_ZIP}"),
+    "67c7250dd739fe00189cffcb": ("1701 MLK Unit 109", f"{_MLK_FULL}, Unit 109, {_MLK_ZIP}"),
+    "67c724f23985db0013d4cd1e": ("1701 MLK Unit 202", f"{_MLK_FULL}, Unit 202, {_MLK_ZIP}"),
+    "67c724f8341e7000127ab7b8": ("1701 MLK Unit 201", f"{_MLK_FULL}, Unit 201, {_MLK_ZIP}"),
+    "67c7253273ad98001942ca27": ("1701 MLK Units 201 and 202", f"{_MLK_FULL}, Units 201 and 202, {_MLK_ZIP}"),
+    "6ad9250e2601d60013a8d214": ("114 Captains Cove", "114 Captains Cove, Cottonwood Shores, TX 78657"),
+    "67c72538d739fe00189d0217": ("106 Captains Cove", "106 Captains Cove, Cottonwood Shores, TX 78657 (also known as 4900 RM 2147, Horseshoe Bay, TX 78657)"),
+    "67c724e91d0ce7001642fb78": ("2312 Enfield", "2312 Enfield Road, Unit 1, Austin, TX 78703"),
+    "67c7251c2fd71b00123181a4": ("1193 Comal", "1193 Comal Street, Austin, TX 78702"),
+    "67c725063ac3080011d1af30": ("10 Glassier", "10 Glassier Lane, Carbondale, CO 81623"),
 }
+SPOKEN_ADDRESS = {k: v[0] for k, v in _HOMES.items()}
+FULL_ADDRESS = {k: v[1] for k, v in _HOMES.items()}
 _NICK_UNIT = re.compile(r"\b(10[89]|20[0-9])\b")
+_STREET_TYPES = re.compile(r"\b(Street|St|Boulevard|Blvd|Road|Rd|Drive|Dr|Lane|Ln|Avenue|Ave|Court|Ct|Way)\b\.?", re.I)
 
 
 def spoken_address(listing_id, nickname=None, live=False):
-    """Street address (with unit) to say aloud. Table first; then the Guesty listing street (+ unit from the nickname); None if unknown."""
+    """Short spoken name for a home: table first; with live=True the Guesty street is shortened (no street type) and a unit is added from the nickname."""
     a = SPOKEN_ADDRESS.get(listing_id)
     if a or not live:      # the call path never waits on Guesty for this
         return a
@@ -137,13 +141,32 @@ def spoken_address(listing_id, nickname=None, live=False):
         st = ""
     if not st:
         return None
+    st = re.sub(r"\s+", " ", _STREET_TYPES.sub("", st)).strip().replace("Martin Luther King Junior", "MLK").replace("Martin Luther King Jr", "MLK").replace("East ", "")
     m = _NICK_UNIT.search(nickname or "")
-    return f"{st}, Unit {m.group(1)}" if m else st
+    return f"{st} Unit {m.group(1)}" if m else st
+
+
+def full_address(listing_id):
+    return FULL_ADDRESS.get(listing_id)
 
 
 RES_FIELDS = ("_id status confirmationCode listingId checkInDateLocalized checkOutDateLocalized source guestsCount "
               "guest.fullName guest.phone guest.email listing.nickname listing.title")
 RES_FIELDS_Q = urllib.parse.quote(RES_FIELDS)
+
+
+_ID_WORD = re.compile(r"(?<![A-Za-z0-9_-])ID(?![A-Za-z0-9_-])")
+
+
+def speakable(o):
+    """Text-to-speech reads the word ID as 'Idaho': spell it I.D. in every string a tool returns (keys, codes and Wi-Fi names are left alone)."""
+    if isinstance(o, str):
+        return _ID_WORD.sub("I.D.", o)
+    if isinstance(o, list):
+        return [speakable(x) for x in o]
+    if isinstance(o, dict):
+        return {k: speakable(v) for k, v in o.items()}
+    return o
 
 
 def _slog(**kw):
@@ -333,7 +356,9 @@ def lookup_reservation(call_id, args, caller_number):
     return {
         "verified": True,
         "property": spoken_address(r.get("listingId"), (r.get("listing") or {}).get("nickname")) or "the home they booked",
-        "property_say_this_way": "Say the street address in `property` (with the unit), never a listing nickname like 'MLK 109', and never the city, state or zip.",
+        "spoken_name": spoken_address(r.get("listingId"), (r.get("listing") or {}).get("nickname")) or "the home they booked",
+        "full_address": full_address(r.get("listingId")),
+        "property_say_this_way": "Name the home with `spoken_name` (house number, short street and unit), never a listing nickname or tag, and never the city, state or zip. Give `full_address` only for shipping or directions, or when the guest asks for the full address.",
         "check_in": r.get("checkInDateLocalized"),
         "check_out": r.get("checkOutDateLocalized"),
         "channel": r.get("source"),
@@ -1382,7 +1407,7 @@ def pending_requests_view(include_past=False):
                 rsv = None
         row["resolved"] = bool(rsv)
         row["home"] = (rsv or {}).get("nickname")
-        row["street_address"] = spoken_address((rsv or {}).get("listing_id"), (rsv or {}).get("nickname")) if rsv else None
+        row["spoken_name"] = spoken_address((rsv or {}).get("listing_id"), (rsv or {}).get("nickname")) if rsv else None
         title = (it.get("property") or "")
         row["captains_cove"] = bool(rsv and manual_only(rsv)) or bool(re.search(r"captain", title, re.I))
         # a request we could not tie to a Guesty reservation is treated as possibly 106/114: urgent for a human, never auto-approved
@@ -1403,7 +1428,7 @@ def _scan_pending_once():
             n += 1
             label = KIND_WORDS.get(it["kind"], "upgrade request")
             urgent = bool(it["urgent"])
-            home = it.get("street_address") or it.get("home") or it.get("property")
+            home = it.get("spoken_name") or it.get("home") or it.get("property")
             text = f"{'URGENT ' if urgent else ''}NEW ENSO REQUEST {label}: {home} res ...{str(it['code'])[-4:]} check-in {it['check_in']} check-out {it['check_out']} ({it['label']})" + (" [could not match to Guesty: check by hand]" if it.get("needs_manual_look") else "")
             events.emit("request_new", text, urgent, {"kind": it["kind"], "property": home, "code_tail": str(it["code"])[-4:],
                                                        "check_in": it["check_in"], "check_out": it["check_out"], "label": it["label"]})
@@ -1564,7 +1589,8 @@ class H(BaseHTTPRequestHandler):
             return self._send(200, {"flags": list(FLAGS)})
         if u.path == "/admin/enso-listing-content":
             try:
-                return self._send(200, {"pages": enso_client.listing_content_safe((qs.get("query") or [""])[0])})
+                pg = enso_client.listing_content_safe((qs.get("query") or [""])[0])
+                return self._send(200, {"pages": pg, "meta": enso_client.LAST_META.get("listing_content")})
             except Exception as e:
                 return self._send(200, {"error": type(e).__name__, "detail": getattr(e, "code", "")})
         return None
@@ -1699,7 +1725,7 @@ class H(BaseHTTPRequestHandler):
                         out = grocery.request_grocery_stocking(call_id, a, (CALLS.get(call_id) or {}).get("reservation"), LOG, guesty)
                     else:
                         out = {"error": "unknown tool"}
-                    results.append({"toolCallId": tc["id"], "result": json.dumps(out)})
+                    results.append({"toolCallId": tc["id"], "result": json.dumps(out if name == "get_wifi" else speakable(out))})
                     _slog(evt="tool", name=name, ms=int((time.time() - _t0) * 1000), call=call_id[-6:])
                 except Exception as e:     # always HTTP 200 with an error field
                     _slog(evt="tool_error", name=name, err=type(e).__name__, ms=int((time.time() - _t0) * 1000), call=call_id[-6:])

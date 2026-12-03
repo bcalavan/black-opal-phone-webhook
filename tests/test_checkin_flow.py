@@ -302,7 +302,7 @@ class PassViewParser(unittest.TestCase):
             def __exit__(self, *a): return False
         with mock.patch.object(E.urllib.request, "urlopen", lambda *a, **k: R(json.dumps(d).encode())):
             v = E.pass_view("tok")
-        self.assertEqual(v["steps_left"], ["guest details", "ID upload", "rental agreement"])
+        self.assertEqual(v["steps_left"], ["guest details", "photo I.D. upload", "rental agreement"])
         self.assertFalse(v["check_in_button_available"]); self.assertEqual(v["check_in_at"], datetime(2026, 12, 4, 16, 0))
         self.assertNotIn("hunter2", json.dumps(v, default=str)); self.assertNotIn("wifi", json.dumps(v, default=str))
         self.assertTrue(v["fees"][0]["purchased"])
@@ -481,21 +481,37 @@ class EventsAndAdmin(Base):
 
 
 class SpokenAddress(unittest.TestCase):
-    def test_table_addresses_have_unit_and_no_city_zip(self):
-        self.assertEqual(S.spoken_address("69d6f54dc00b6500141ad0ad", "MLK 109"), "1701 East Martin Luther King Junior Boulevard, Unit 109")
-        self.assertEqual(S.spoken_address("6ac924bb01907b00227e1ed4", "MLK 108 & 109"), "1701 East Martin Luther King Junior Boulevard, Units 108 and 109")
+    def test_spoken_names_are_short_no_city_zip_no_nickname(self):
+        self.assertEqual(S.spoken_address("69d6f54dc00b6500141ad0ad", "MLK 109"), "1701 MLK Unit 109")
+        self.assertEqual(S.spoken_address("6ac924bb01907b00227e1ed4", "MLK 108 & 109"), "1701 MLK Units 108 and 109")
         self.assertEqual(S.spoken_address("67c72538d739fe00189d0217", "Captain Cove"), "106 Captains Cove")
-        self.assertEqual(S.spoken_address("6ad9250e2601d60013a8d214", "114 Captains Cove"), "114 Captains Cove")
+        self.assertEqual(S.spoken_address("6ad9250e2601d60013a8d214", "x"), "114 Captains Cove")
+        self.assertEqual(S.spoken_address("67c724e91d0ce7001642fb78", "ENF2312"), "2312 Enfield")
+        self.assertEqual(S.spoken_address("67c7251c2fd71b00123181a4", "COM1193"), "1193 Comal")
         for v in S.SPOKEN_ADDRESS.values():
-            for bad in ("Austin", "TX", "Texas", "78", "CO ", "Colorado", "Galveston", "MLK", "Horseshoe"):
+            for bad in ("Austin", "TX", "Texas", "Boulevard", "Street", "Road", "Drive", "Lane", "Martin Luther", "78", "Colorado", "Galveston"):
                 self.assertNotIn(bad, v)
+        self.assertEqual(set(S.SPOKEN_ADDRESS), set(S.FULL_ADDRESS))
 
-    def test_unknown_listing_falls_back_to_guesty_street_plus_unit(self):
+    def test_full_addresses_have_street_type_city_zip(self):
+        self.assertEqual(S.full_address("69d6f54dc00b6500141ad0ad"), "1701 East Martin Luther King Jr Boulevard, Unit 109, Austin, TX 78702")
+        for v in S.FULL_ADDRESS.values():
+            self.assertRegex(v, r"\d{5}")
+
+    def test_unknown_listing_live_fallback_shortens_street(self):
+        with mock.patch.object(S, "_g_rows", lambda path: [{"address": {"street": "1701 East Martin Luther King Junior Boulevard"}}]):
+            self.assertEqual(S.spoken_address("new", "MLK 202", live=True), "1701 MLK Unit 202")
         with mock.patch.object(S, "_g_rows", lambda path: [{"address": {"street": "9 Test Road"}}]):
-            self.assertEqual(S.spoken_address("new", "MLK 202", live=True), "9 Test Road, Unit 202")
-            self.assertEqual(S.spoken_address("new", "Other", live=True), "9 Test Road")
+            self.assertEqual(S.spoken_address("new", "Other", live=True), "9 Test")
         with mock.patch.object(S, "_g_rows", lambda path: []):
             self.assertIsNone(S.spoken_address("new", "Other", live=True))
+
+
+class Speakable(unittest.TestCase):
+    def test_id_is_spelled_for_tts_but_codes_and_keys_untouched(self):
+        out = S.speakable({"steps_left": ["ID upload", "guest details"], "reservation_id": "ID", "n": 3, "x": "caller ID, VALID and IDX-1 stay", "s": "photo ID."})
+        self.assertEqual(out["steps_left"][0], "I.D. upload"); self.assertIn("reservation_id", out)
+        self.assertEqual(out["x"], "caller I.D., VALID and IDX-1 stay"); self.assertEqual(out["s"], "photo I.D.")
 
 
 if __name__ == "__main__":
