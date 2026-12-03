@@ -1984,6 +1984,11 @@ class H(BaseHTTPRequestHandler):
                 return self._send(200, {"error": type(e).__name__, "detail": getattr(e, "code", "")})
         if u.path == "/admin/flags":
             return self._send(200, {"flags": list(FLAGS)})
+        if u.path == "/admin/enso-booking":
+            try:
+                return self._send(200, enso_client.booking_view((qs.get("code") or [""])[0]))
+            except Exception as ex:
+                return self._send(200, {"error": type(ex).__name__, "detail": getattr(ex, "code", "")})
         if u.path == "/admin/pack-status":
             return self._send(200, {"status": {**PP.STATUS, "built_at": PP.PACK.get("built_at"), "source": PP.PACK.get("source")}, "coverage": PP.coverage()})
         if u.path == "/admin/pack-query":
@@ -2002,14 +2007,14 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         if urllib.parse.urlparse(self.path).path == "/grocery-form":
             return self._grocery_form("GET")
-        if urllib.parse.urlparse(self.path).path in ("/admin/events", "/admin/enso-pending", "/admin/flags", "/admin/enso-listing-content", "/admin/pack-status", "/admin/pack-query"):
+        if urllib.parse.urlparse(self.path).path in ("/admin/events", "/admin/enso-pending", "/admin/flags", "/admin/enso-listing-content", "/admin/pack-status", "/admin/pack-query", "/admin/enso-booking"):
             if not self._admin_ok():
                 return self._send(401, {"error": "unauthorized"})
             return self._admin_read(self.path)
         self._send(200, {"ok": True, "send_enabled": SEND_ENABLED})
 
     def do_POST(self):
-        if urllib.parse.urlparse(self.path).path in ("/admin/events", "/admin/enso-pending", "/admin/enso-listing-content", "/admin/pack-status", "/admin/pack-query"):
+        if urllib.parse.urlparse(self.path).path in ("/admin/events", "/admin/enso-pending", "/admin/enso-listing-content", "/admin/pack-status", "/admin/pack-query", "/admin/enso-booking"):
             if not self._admin_ok():
                 return self._send(401, {"error": "unauthorized"})
             return self._admin_read(self.path)

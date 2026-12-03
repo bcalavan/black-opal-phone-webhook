@@ -637,3 +637,38 @@ def listing_content_safe(query, max_pages=6):
         rec(pg, [])
         out.append({"page": str((pg.get("listing") or {}).get("nickname") or pg.get("nickname") or pg.get("name") or "") if isinstance(pg, dict) else "", "items": items})
     return out
+
+
+_TIME_KEY = re.compile(r"time|date|arriv|depart|check_?in|check_?out|status|sync|source|channel|integration_type|updated|modified|created|edited|override|custom", re.I)
+_LOCKISH = re.compile(r"lock|device|august|access|door|pass|code|key|pin", re.I)
+
+
+def booking_view(code):
+    """READ-ONLY: one Enso booking as the console holds it: date/time/status/sync fields with values, and the paths (never the values) of lock/device/code fields,
+    so the sync chain Guesty -> Enso -> lock window can be checked without exposing a code."""
+    row, gid, _bid = _find_booking(code)
+    if not (row and gid):
+        return {"found": False}
+    g = _get(f"/guests/{urllib.parse.quote(gid)}")
+    want = re.sub(r"[^A-Za-z0-9]", "", code).upper()
+    bks = [b for b in (g.get("bookings") or []) if isinstance(b, dict) and want in re.sub(r"[^A-Za-z0-9]", "", json.dumps({k: b.get(k) for k in ("ota_confirmation_code", "integration_booking_id", "id", "booking_id")})).upper()]
+    if len(bks) != 1:
+        return {"found": False, "reason": "booking_not_unique", "n": len(bks)}
+    b = bks[0]
+    vals, lockish = {}, []
+
+    def rec(o, path):
+        if isinstance(o, dict):
+            for k, v in o.items():
+                rec(v, path + [str(k)])
+        elif isinstance(o, list):
+            for n, v in enumerate(o[:25]):
+                rec(v, path + [str(n)])
+        else:
+            p = ".".join(path)
+            if _LOCKISH.search(p) and not re.search(r"status|time|date|enabled|sync|active|type|state", path[-1], re.I):
+                lockish.append({"path": p[:100], "type": type(o).__name__})
+            elif _TIME_KEY.search(p) and len(p) < 100 and isinstance(o, (str, int, float, bool)) and not re.search(r"pass|code|key|pin|secret|token", p, re.I):
+                vals[p] = o if not isinstance(o, str) else o[:60]
+    rec(b, [])
+    return {"found": True, "values": vals, "lock_related_paths": lockish[:40], "top_keys": sorted(b.keys())[:60]}
