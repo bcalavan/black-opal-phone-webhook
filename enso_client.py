@@ -22,6 +22,8 @@ The pool/client/identity-pool ids below are the console's public front-end confi
 Provider switch: ENSO_PROVIDER=stub + ENSO_STUB_FILE=<json> is for local tests with fake data only.
 """
 import re, json, os, re, sys, time, urllib.parse, urllib.request, urllib.error, threading
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 API = "https://api.ensoconnect.com/prod"
 REGION = "us-east-1"
@@ -98,22 +100,38 @@ def writes_allowed():
     return os.environ.get("ALLOW_WRITES") == "1" and os.environ.get("KILL_SWITCH") != "1" and not KILLED["on"]
 
 
-def _post(path, body):
+def _request(method, path, body=None):
+    """Signed Enso API call. Body is JSON-encoded when given. Raises EnsoError('http_NNN') on HTTP errors; never includes response bodies (they can hold codes)."""
     from botocore.auth import SigV4Auth
     from botocore.awsrequest import AWSRequest
     from botocore.credentials import Credentials
     with _lock:
         c = _credentials()
         url = API + path
-        data = json.dumps(body).encode()
-        req = AWSRequest(method="POST", url=url, data=data, headers={"X-Enso-User-Id": _sess["sub"], "Content-Type": "application/json"})
+        data = json.dumps(body).encode() if body is not None else None
+        headers = {"X-Enso-User-Id": _sess["sub"]}
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        req = AWSRequest(method=method, url=url, data=data, headers=headers)
         SigV4Auth(Credentials(c["AccessKeyId"], c["SecretKey"], c["SessionToken"]), "execute-api", REGION).add_auth(req)
-        r = urllib.request.Request(url, data=data, headers=dict(req.headers.items()), method="POST")
+        r = urllib.request.Request(url, data=data, headers=dict(req.headers.items()), method=method)
     try:
         with urllib.request.urlopen(r, timeout=25) as resp:
             return json.loads(resp.read() or b"{}")
     except urllib.error.HTTPError as e:
+        try:
+            e.read()          # drain, discard (may contain codes)
+        except Exception:
+            pass
         raise EnsoError(f"http_{e.code}")
+
+
+def _post(path, body):
+    return _request("POST", path, body)
+
+
+def _patch(path, body):
+    return _request("PATCH", path, body)
 
 
 def _write(path, body, describe):
@@ -672,3 +690,102 @@ def booking_view(code):
                 vals[p] = o if not isinstance(o, str) else o[:60]
     rec(b, [])
     return {"found": True, "values": vals, "lock_related_paths": lockish[:40], "top_keys": sorted(b.keys())[:60]}
+
+
+
+def _booking_ids(code):
+    """Internal only: guest_id and booking_id for one confirmation code. Never logged or returned to a caller."""
+    row, gid, bid = _find_booking(code)
+    if not (row and gid):
+        return None
+    g = _get(f"/guests/{urllib.parse.quote(gid)}")
+    want = re.sub(r"[^A-Za-z0-9]", "", code).upper()
+    bks = [b for b in (g.get("bookings") or []) if isinstance(b, dict) and want in re.sub(r"[^A-Za-z0-9]", "", json.dumps({k: b.get(k) for k in ("ota_confirmation_code", "integration_booking_id", "id", "booking_id")})).upper()]
+    if len(bks) != 1 and len(g.get("bookings") or []) == 1:
+        bks = [g["bookings"][0]]
+    if len(bks) != 1:
+        return None
+    b = bks[0]
+    return {"guest_id": b.get("guest_id") or gid, "booking_id": b.get("booking_id") or bid}
+
+
+def _ct_ms(ms):
+    """Epoch-ms -> 'YYYY-MM-DD HH:MM CT' (America/Chicago). None if not a timestamp."""
+    try:
+        if not isinstance(ms, (int, float)) or ms < 1e11:
+            return None
+        return datetime.fromtimestamp(ms / 1000, ZoneInfo("America/Chicago")).strftime("%Y-%m-%d %H:%M CT")
+    except Exception:
+        return None
+
+
+def lock_window_snapshot(code):
+    """READ-ONLY times and lock window for a booking, in CT. No codes, ids or tokens."""
+    v = booking_view(code)
+    vals = v.get("values") or {}
+    return {
+        "found": bool(v.get("found")),
+        "checkin_time": vals.get("checkin_time"),
+        "checkout_time": vals.get("checkout_time"),
+        "checkin_at": _ct_ms(vals.get("checkin_raw")),
+        "checkout_at": _ct_ms(vals.get("checkout_raw")),
+        "lock_start_at": _ct_ms(vals.get("lock_codes.0.start")),
+        "lock_end_at": _ct_ms(vals.get("lock_codes.0.end")),
+        "lock_status": vals.get("lock_codes.0.status"),
+        "lock_seam_managed": vals.get("lock_codes.0.is_seam_managed"),
+        "updated_at": _ct_ms(vals.get("updated_at")) or vals.get("updated_at"),
+    }
+
+
+def expected_lock_window(checkin_time, checkout_time, checkin_day, checkout_day):
+    """Enso/Seam window observed on this account: start = check-in minus 2 hours, end = check-out plus 2 hours. Times are 'HH:MM', days 'YYYY-MM-DD'."""
+    def at(day, hhmm, delta_h):
+        y, m, d = (int(x) for x in day.split("-"))
+        hh, mm = (int(x) for x in hhmm.split(":"))
+        return (datetime(y, m, d, hh, mm, tzinfo=ZoneInfo("America/Chicago")) + timedelta(hours=delta_h)).strftime("%Y-%m-%d %H:%M CT")
+    out = {}
+    if checkin_time and checkin_day:
+        out["lock_start_at"] = at(checkin_day, checkin_time, -2)
+    if checkout_time and checkout_day:
+        out["lock_end_at"] = at(checkout_day, checkout_time, 2)
+    return out
+
+
+def resync_from_pms(code):
+    """POST /bookings/resync {guest_id}, the console's 'Resync from PMS' button. Returns keys only, never ids."""
+    ids = _booking_ids(code)
+    if not ids:
+        return {"ok": False, "reason": "booking_not_found"}
+    try:
+        r = _request("POST", "/bookings/resync", {"guest_id": ids["guest_id"]})
+    except EnsoError as e:
+        return {"ok": False, "reason": str(e)}
+    keys = sorted(r.keys())[:20] if isinstance(r, dict) else [type(r).__name__]
+    n = 0
+    if isinstance(r, dict):
+        n = len(r.get("bookings") or ([] if not r.get("booking_id") else [r]))
+    return {"ok": True, "response_keys": keys, "n_bookings": n}
+
+
+def patch_booking_times(code, checkin_time=None, checkout_time=None):
+    """PATCH /bookings with the console's booking-edit shape: guest_id, booking_id, and the time fields. Times are 'HH:MM'."""
+    ids = _booking_ids(code)
+    if not ids:
+        return {"ok": False, "reason": "booking_not_found"}
+    body = {"guest_id": ids["guest_id"], "booking_id": ids["booking_id"]}
+    if checkin_time:
+        if not re.match(r"^\d{2}:\d{2}$", checkin_time):
+            return {"ok": False, "reason": "bad_time"}
+        body["checkin_time"] = checkin_time
+    if checkout_time:
+        if not re.match(r"^\d{2}:\d{2}$", checkout_time):
+            return {"ok": False, "reason": "bad_time"}
+        body["checkout_time"] = checkout_time
+    if len(body) == 2:
+        return {"ok": False, "reason": "no_times"}
+    try:
+        r = _request("PATCH", "/bookings", body)
+    except EnsoError as e:
+        return {"ok": False, "reason": str(e)}
+    keys = sorted(r.keys())[:20] if isinstance(r, dict) else [type(r).__name__]
+    return {"ok": True, "response_keys": keys}

@@ -238,3 +238,27 @@ class StripeWebhook(Up):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EnsoLockHelpers(unittest.TestCase):
+    def test_expected_window_is_minus_two_plus_two(self):
+        import enso_client as E
+        e = E.expected_lock_window("12:00", "10:00", "2026-12-04", "2026-12-05")
+        self.assertEqual(e["lock_start_at"], "2026-12-04 10:00 CT")
+        self.assertEqual(e["lock_end_at"], "2026-12-05 12:00 CT")
+        e2 = E.expected_lock_window("16:00", "10:00", "2026-12-04", "2026-12-05")
+        self.assertEqual(e2["lock_start_at"], "2026-12-04 14:00 CT")
+
+    def test_resync_and_patch_return_keys_only(self):
+        import enso_client as E
+        E._booking_ids = lambda code: {"guest_id": "g-test", "booking_id": "b-test"}
+        seen = []
+        E._request = lambda method, path, body=None: (seen.append((method, path, sorted((body or {}).keys()))) or {"bookings": [{}], "status": "ok"})
+        r = E.resync_from_pms("HA-OkFT36z")
+        self.assertTrue(r["ok"])
+        self.assertEqual(seen[0][:2], ("POST", "/bookings/resync"))
+        self.assertNotIn("g-test", json.dumps(r))
+        p = E.patch_booking_times("HA-OkFT36z", checkin_time="12:00")
+        self.assertTrue(p["ok"])
+        self.assertEqual(seen[1][:2], ("PATCH", "/bookings"))
+        self.assertEqual(E.patch_booking_times("HA-OkFT36z", checkin_time="noon")["reason"], "bad_time")

@@ -2065,14 +2065,14 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         if urllib.parse.urlparse(self.path).path == "/grocery-form":
             return self._grocery_form("GET")
-        if urllib.parse.urlparse(self.path).path in ("/admin/events", "/admin/enso-pending", "/admin/flags", "/admin/enso-listing-content", "/admin/pack-status", "/admin/pack-query", "/admin/enso-booking"):
+        if urllib.parse.urlparse(self.path).path in ("/admin/events", "/admin/enso-pending", "/admin/flags", "/admin/enso-listing-content", "/admin/pack-status", "/admin/pack-query", "/admin/enso-booking", "/admin/enso-lock-probe"):
             if not self._admin_ok():
                 return self._send(401, {"error": "unauthorized"})
             return self._admin_read(self.path)
         self._send(200, {"ok": True, "send_enabled": SEND_ENABLED})
 
     def do_POST(self):
-        if urllib.parse.urlparse(self.path).path in ("/admin/events", "/admin/enso-pending", "/admin/enso-listing-content", "/admin/pack-status", "/admin/pack-query", "/admin/enso-booking"):
+        if urllib.parse.urlparse(self.path).path in ("/admin/events", "/admin/enso-pending", "/admin/enso-listing-content", "/admin/pack-status", "/admin/pack-query", "/admin/enso-booking", "/admin/enso-lock-probe"):
             if not self._admin_ok():
                 return self._send(401, {"error": "unauthorized"})
             return self._admin_read(self.path)
@@ -2126,6 +2126,24 @@ class H(BaseHTTPRequestHandler):
                 except Exception as ex:
                     out["put"] = {"status": "error", "err": type(ex).__name__, "detail": str(ex)[:200]}
                 out["after"] = (_g_rows(f"/v1/reservations/{rsv['id']}?fields={fields}") or [{}])[0]
+            return self._send(200, out)
+        if self.path == "/admin/enso-lock-probe":
+            if not self._admin_ok():
+                return self._send(401, {"error": "unauthorized"})
+            n = int(self.headers.get("Content-Length", 0) or 0)
+            body = json.loads(self.rfile.read(n) or b"{}") if 0 < n <= 4096 else {}
+            code = (body.get("code") or "").strip()
+            allowed = [c.strip().upper() for c in os.environ.get("TIME_TEST_CODES", "HA-OkFT36z").split(",") if c.strip()]
+            if code.upper() not in allowed:
+                return self._send(200, {"ok": False, "reason": "not_an_allowed_test_reservation"})
+            action = (body.get("action") or "view").strip()
+            out = {"ok": True, "action": action, "before": enso_client.lock_window_snapshot(code)}
+            if action == "resync":
+                out["resync"] = enso_client.resync_from_pms(code)
+            elif action == "patch_times":
+                out["patch"] = enso_client.patch_booking_times(code, body.get("checkin_time"), body.get("checkout_time"))
+            if action != "view":
+                out["after"] = enso_client.lock_window_snapshot(code)
             return self._send(200, out)
         if self.path == "/admin/enso-approve":       # approve one pending early check-in / late checkout with the SAME checks as the phone tool (no window rule)
             if not self._admin_ok():
