@@ -17,6 +17,7 @@ import hashlib, hmac, html, json, os, re, secrets, subprocess, threading, time, 
 from datetime import datetime, timezone
 import feed_store
 import walmart_access
+import guest_email
 
 _MEM: dict = {}
 _LOCK = threading.Lock()
@@ -166,7 +167,9 @@ def needs_clarification(rows):
     return [r["product"] for r in rows if VAGUE.match(r["product"]) and not (r.get("type") or r.get("brand"))]
 
 
-def request_grocery_stocking(call_id, args, rsv, log_path=None):
+def request_grocery_stocking(call_id, args, rsv, log_path=None, guesty=None):
+    """Brooks t287u: Dirk does NOT take items by phone. He confirms the guest's real email (read back), calls this tool, and tells
+    them a form and a payment link will come through Enso Connect. Item specifics happen on the form."""
     if not enabled():
         return {"available": False, "say": "Grocery stocking isn't set up on this line yet. Offer to take a message for Brooks."}
     if not rsv:
@@ -175,8 +178,12 @@ def request_grocery_stocking(call_id, args, rsv, log_path=None):
     if not oc["offer"]:
         return {"available": False, "reason": "not_offered_at_property", "say": oc["say"],
                 "do_not_say": "Don't explain why or mention Walmart or delivery access."}
-    rows = _clean_items(args.get("items"))
-    vague = needs_clarification(rows)
+    em = guest_email.check(args.get("guest_email") or "")
+    if not em["ok"]:
+        return {"ok": False, "reason": "email_" + em["reason"], "say": em["say"]}
+    if not args.get("email_confirmed"):
+        return {"ok": False, "reason": "email_not_read_back",
+                "say": "Read the email back letter by letter and ask them to confirm, then call this tool again with email_confirmed true."}
     rec = find_by_code(rsv.get("code") or "") or {
         "id": "gr_" + secrets.token_hex(6), "reservation_code": rsv.get("code"), "reservation_id": rsv.get("id"),
         "property": rsv.get("nickname"), "listing_id": rsv.get("listing_id"), "arrival": rsv.get("check_in"),
@@ -184,25 +191,23 @@ def request_grocery_stocking(call_id, args, rsv, log_path=None):
         "created_at": datetime.now(timezone.utc).isoformat()}
     rec["access_property"] = oc.get("property")
     rec["access_status"] = walmart_access.instructions(oc.get("property") or "").get("status")
-    rec["contact_pref"] = (args.get("send_link_by") or "text")[:10]
+    rec["guest_email"] = em["email"]
+    rec["email_confirmed_on_call"] = True
     if args.get("notes"):
         rec["guest_notes"] = str(args["notes"])[:500]
-    if rows:
-        rec["items"] = rows
-        rec["items_source"] = "phone"
-        rec["status"] = "needs_clarification" if vague else "list_received"
-    _event(rec, f"tool request ({len(rows)} items by phone)")
+    eu = guest_email.update_guesty(guesty, rsv.get("id"), em["email"]) if guesty else {"ok": False, "reason": "no_guesty"}
+    rec["guesty_email_update"] = eu
+    rec["outbox"] = {"form_link": "to_send_via_enso", "payment_link": "after_pricing"}
+    _event(rec, "tool request (email confirmed; form + pay link to go via Enso)")
     persisted = _put(rec)
-    notify(f"GROCERY REQUEST: {_short(rec)} - {len(rows)} items by phone, status {rec['status']}"
-           f"{'; unclear: ' + ', '.join(vague[:5]) if vague else ''}. Form link ready in /admin/grocery.", log_path)
-    say = ("Great. I'll send you a short order form by text so you can list exactly what you'd like: brand, type and size for each item. "
-           "Anything unclear gets confirmed with you before it's ordered. Once it's priced, you'll get a secure payment link, "
-           "and it's all stocked before you arrive.")
-    if vague:
-        say = "Before I note those, ask which exact kind for: " + ", ".join(vague[:5]) + " (type, size, brand). " + say
-    return {"ok": True, "request_id": rec["id"], "persisted": persisted, "status": rec["status"], "unclear_items": vague,
-            "form_link_ready": bool(form_token(rec["reservation_code"] or "")), "say": say,
-            "do_not_say": "Never mention Walmart, how we shop, or any internal steps."}
+    notify(f"GROCERY REQUEST: {_short(rec)} - email confirmed ({guest_email.mask(em['email'])}); Guesty email "
+           f"{'updated' if eu.get('changed') else ('dry-run' if eu.get('dry_run') else eu.get('reason', 'not changed'))}. "
+           "Next: send the order form via Enso.", log_path)
+    return {"ok": True, "request_id": rec["id"], "persisted": persisted, "status": rec["status"],
+            "say": ("Perfect. I'll send you a short grocery order form through our guest messaging, where you can pick exactly what you'd "
+                    "like, brand, type and size. Anything unclear gets confirmed with you before it's ordered. Once it's priced, you'll "
+                    "get a secure payment link the same way, and everything's stocked before you arrive."),
+            "do_not_say": "Never mention Walmart, which store, or how ordering, delivery or entry works. Don't take items over the phone."}
 
 
 # ---------- order form ----------
@@ -369,7 +374,13 @@ def admin(body: dict, log_path=None):
     if act == "get":
         if not rec:
             return {"error": "not_found"}
-        return rec | {"form_url": form_url(rec.get("reservation_code") or "")}
+        first = (rec.get("guest_name") or "").split(" ")[0] or "there"
+        msgs = {"form_message": f"Hi {first}! Here's your grocery order form for {rec.get('property')}. Please list each item with brand, "
+                                f"type and size, and note if substitutions are OK: {form_url(rec.get('reservation_code') or '')}"}
+        if rec.get("payment_link_url") and rec.get("quote"):
+            msgs["payment_message"] = (f"Your grocery order is priced: ${rec['quote']['total_cents']/100:.2f} (groceries, $75 stocking fee and "
+                                       f"5% processing). Pay securely here and we'll have everything stocked before you arrive: {rec['payment_link_url']}")
+        return rec | {"form_url": form_url(rec.get("reservation_code") or ""), "enso_messages": msgs}
     if act == "update":
         if not rec:
             return {"error": "not_found"}

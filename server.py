@@ -963,7 +963,7 @@ class H(BaseHTTPRequestHandler):
                     elif name == "take_message":
                         out = take_message(call_id, a, caller)
                     elif name == "request_grocery_stocking":
-                        out = grocery.request_grocery_stocking(call_id, a, (CALLS.get(call_id) or {}).get("reservation"), LOG)
+                        out = grocery.request_grocery_stocking(call_id, a, (CALLS.get(call_id) or {}).get("reservation"), LOG, guesty)
                     else:
                         out = {"error": "unknown tool"}
                     results.append({"toolCallId": tc["id"], "result": json.dumps(out)})
