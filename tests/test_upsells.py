@@ -211,6 +211,7 @@ class StripeWebhook(Up):
         out = S.apply_paid_upsell(self.sess())
         self.assertTrue(out["updated"]); self.assertEqual(self.puts[0], ("/v1/reservations/r1", {"plannedArrival": "12:00"}))
         self.assertTrue(S.FLAGS[-1]["urgent"]); self.assertIn("PAID $150.00", S.FLAGS[-1]["text"])
+        self.assertIn("lock code window", S.FLAGS[-1]["text"])
 
     def test_paid_late_updates_departure(self):
         S.apply_paid_upsell(self.sess(metadata={"type": "late_checkout", "reservation_id": "r1", "new_time": "12:00"}))

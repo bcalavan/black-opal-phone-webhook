@@ -1579,7 +1579,18 @@ def apply_paid_upsell(session):
         return {"handled": True, "confirmation_sent": bool(sent)}
     words = KIND_WORDS[kind]
     field = "plannedArrival" if kind == "early_checkin" else "plannedDeparture"
-    todo = "BROOKS: tell the cleaners the new time and make sure the home is ready" if kind == "early_checkin" else "BROOKS: tell the cleaners the new checkout time"
+    # Enso check-in/out times follow a Guesty plannedArrival/plannedDeparture change on their own (verified on HA-OkFT36z).
+    # The August/Seam lock window does not: PMS resync and PATCH /bookings both left lock_codes.0.start unchanged (status stayed unset).
+    if kind == "early_checkin":
+        hh, mm = (int(x) for x in new_time.split(":"))
+        start = f"{(hh-2)%24:02d}:{mm:02d}"
+        todo = (f"BROOKS: tell the cleaners the new time and make sure the home is ready. "
+                f"Also update the lock code window by hand (it does not follow the Guesty/Enso time change): start should be {_hhmm_label(start)} (2 hours before the new check-in), end stays 2 hours after checkout.")
+    else:
+        hh, mm = (int(x) for x in new_time.split(":"))
+        end = f"{(hh+2)%24:02d}:{mm:02d}"
+        todo = (f"BROOKS: tell the cleaners the new checkout time. "
+                f"Also update the lock code window by hand (it does not follow the Guesty/Enso time change): end should be {_hhmm_label(end)} (2 hours after the new checkout).")
     if os.environ.get("GUESTY_TIME_UPDATE_ENABLED", "0") != "1":
         flag_for_team(kind, rsv, f"PAID ${amt:.2f} for {words} at {_hhmm_label(new_time)} at {home}; Guesty time update is OFF: set {field} to {new_time} by hand. {todo}", urgent=True, ev="upsell_paid")
         return {"handled": True, "updated": False, "reason": "guesty_update_off"}
