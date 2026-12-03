@@ -333,3 +333,78 @@ def device_action(kind, ids, device_id=None):
     if os.environ.get("ENSO_PROVIDER") == "stub":
         return {"ok": True, "dry_run": not writes_allowed(), "would": kind, "stub": True}
     return {"ok": True, **_write("/actions", body, kind)}
+
+
+# ======================= FEED ENRICHMENT (Dec 3, read-only) =======================
+_ENSO_URL = re.compile(r"https://[A-Za-z0-9.-]*ensoconnect\.com/[^\s\"'<>]*")
+
+
+def _safe_path(p):
+    return re.sub(r"[0-9a-fA-F]{8}-[0-9a-fA-F-]{27}|\d{3,}|[0-9a-fA-F]{16,}", "#", p)[:90]
+
+
+def shape_paths(obj, limit=150):
+    """Key paths only (ids/digits masked), never values."""
+    out, seen = [], set()
+
+    def rec(o, pre):
+        if len(out) >= limit:
+            return
+        if isinstance(o, dict):
+            for k, v in o.items():
+                p = _safe_path(f"{pre}.{k}" if pre else str(k))
+                if isinstance(v, (dict, list)):
+                    rec(v, p)
+                else:
+                    kind = "url" if isinstance(v, str) and _ENSO_URL.match(v) else type(v).__name__
+                    key = (p, kind)
+                    if key not in seen:
+                        seen.add(key); out.append(f"{p}:{kind}")
+        elif isinstance(o, list):
+            for v in o[:3]:
+                rec(v, pre + "[]")
+    rec(obj, "")
+    return out
+
+
+def guest_rows_for(code):
+    rows = _rows(_get("/guests", {"query": code}))
+    return [r for r in rows if code.upper() in json.dumps(r).upper()]
+
+
+def find_pass_link(row):
+    """Best Enso guest-pass link (https ensoconnect.com, with auth=) inside a guests row. Never fetched here."""
+    cands = []
+    for k, v in _walk(row):
+        if isinstance(v, str):
+            m = _ENSO_URL.search(v)
+            if m:
+                cands.append((0 if re.search(r"keycard|boarding|pass|arrival|guest", k, re.I) else 1, 0 if "auth=" in m.group(0) else 1, m.group(0)))
+    cands.sort()
+    return cands[0][2] if cands else None
+
+
+def wifi_in(obj):
+    for k, v in _walk(obj):
+        if k == "wifi_info" and isinstance(v, dict) and v.get("ssid"):
+            return {"ssid": v.get("ssid"), "password": v.get("password") or ""}
+    return None
+
+
+def listing_wifi(queries, match_any):
+    """Try listing-content searches; return {'ssid','password'} or None. match_any: lowercase strings, one must appear in the page blob."""
+    for q in queries:
+        if not q:
+            continue
+        try:
+            pages = _rows(_get("/listings/content", {"query": q}))
+        except EnsoError:
+            continue
+        for page in pages:
+            blob = json.dumps(page).lower()
+            if match_any and not any(m and m in blob for m in match_any):
+                continue
+            w = wifi_in(page)
+            if w:
+                return w
+    return None

@@ -672,6 +672,67 @@ class H(BaseHTTPRequestHandler):
                                 "fields_stored": len(rec), "dropped_keys": dropped[:20], "persisted": res["persisted"]}) + "\n")
         return self._send(200, {"ok": True, "stored": len(rec), "dropped": len(dropped), "persisted": res["persisted"]})
 
+    def _admin_enrich(self):
+        """Read-only Enso lookups to fill Wi-Fi + boarding-pass link on stored feed records. Header X-Admin-Secret.
+        Body: {"mode":"probe"|"enrich","items":[{"code":..., "nickname":..., "address":..., "listing_id":...}]}. Returns counts/shapes only, never values."""
+        adm = os.environ.get("ADMIN_SECRET", "")
+        if not adm or not hmac.compare_digest(self.headers.get("X-Admin-Secret", ""), adm):
+            return self._send(401, {"error": "unauthorized"})
+        n = int(self.headers.get("Content-Length", 0) or 0)
+        try:
+            body = json.loads(self.rfile.read(n) or b"{}") if 0 < n <= 64 * 1024 else {}
+        except ValueError:
+            return self._send(400, {"error": "bad_json"})
+        if not enso_client.configured():
+            return self._send(200, {"ok": False, "error": "enso_not_configured"})
+        items = [i for i in (body.get("items") or []) if isinstance(i, dict) and i.get("code")][:8]
+        mode = body.get("mode", "enrich")
+        out = []
+        for it in items:
+            code = str(it["code"]).strip()
+            res = {"i": body.get("tag", "") , "rows": 0, "link": False, "wifi": False, "stored": False}
+            try:
+                rows = enso_client.guest_rows_for(code)
+                res["rows"] = len(rows)
+                row = rows[0] if rows else None
+                if mode == "probe":
+                    res["row_shape"] = enso_client.shape_paths(row) if row else []
+                link = enso_client.find_pass_link(row) if row else None
+                w = enso_client.wifi_in(row) if row else None
+                names = [str(it.get(k) or "").strip() for k in ("map_name", "nickname", "title", "address")]
+                if not w:
+                    w = enso_client.listing_wifi(names, [x.lower() for x in names[:2] if x])
+                    if mode == "probe" and not w:
+                        res["listing_probe"] = {}
+                        for q in names[:3]:
+                            if q:
+                                try:
+                                    pg = enso_client._rows(enso_client._get("/listings/content", {"query": q}))
+                                    res["listing_probe"][q[:12]] = {"pages": len(pg), "shape": enso_client.shape_paths(pg[0], 40) if pg else []}
+                                except enso_client.EnsoError as e:
+                                    res["listing_probe"][q[:12]] = {"error": e.code}
+                res["link"], res["wifi"] = bool(link), bool(w)
+                if mode == "enrich" and (link or w):
+                    rec = feed_store.get(code)
+                    if rec is not None:
+                        if link and re.match(r"^https://[A-Za-z0-9.-]*ensoconnect\.com/", link):
+                            rec["arrival_url"] = link
+                        if w:
+                            rec["wifi_name"] = str(w["ssid"])[:500]
+                            if w.get("password"):
+                                rec["wifi_password"] = str(w["password"])[:500]
+                        feed_store.put(rec)
+                        res["stored"] = True
+            except enso_client.EnsoError as e:
+                res["error"] = e.code
+            except Exception as e:
+                res["error"] = type(e).__name__
+            out.append(res)
+        with LOCK, open(LOG, "a") as f:
+            f.write(json.dumps({"at": datetime.now(timezone.utc).isoformat(), "type": "enso_enrich", "mode": mode, "n": len(out),
+                                "links": sum(r["link"] for r in out), "wifi": sum(r["wifi"] for r in out)}) + "\n")
+        return self._send(200, {"ok": True, "mode": mode, "results": out})
+
     def do_GET(self):
         self._send(200, {"ok": True, "send_enabled": SEND_ENABLED})
 
@@ -687,6 +748,8 @@ class H(BaseHTTPRequestHandler):
             return self._send(200, {"killed": enso_client.KILLED["on"], "lock_tools_on": lock_tools_on(), "writes_allowed": enso_client.writes_allowed(), "feed": feed_store.status()})
         if self.path == "/enso-feed":
             return self._enso_feed()
+        if self.path == "/admin/enrich-feed":
+            return self._admin_enrich()
         if self.path != "/vapi":
             return self._send(404, {})
         if not SECRET or not hmac.compare_digest(self.headers.get("X-Vapi-Secret", ""), SECRET):
