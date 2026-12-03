@@ -31,6 +31,7 @@ import enso_client
 import feed_store
 import august_client
 import grocery
+import reslookup as RL
 TZ = ZoneInfo(os.environ.get('PROPERTY_TZ', 'America/Chicago'))   # all active listings are in Texas
 WIFI_BEFORE_HOURS = 48
 ENSO_URL = re.compile(r"https://guest\.ensoconnect\.com/\?auth=[A-Za-z0-9._~%\-]+")
@@ -96,66 +97,193 @@ def full_name_matches(said, on_file):
     return a[0] in _tokens(on_file) and a[-1] in _tokens(on_file)
 
 
+RES_FIELDS = ("_id status confirmationCode listingId checkInDateLocalized checkOutDateLocalized source guestsCount "
+              "guest.fullName guest.phone guest.email listing.nickname listing.title")
+RES_FIELDS_Q = urllib.parse.quote(RES_FIELDS)
+
+
+def _slog(**kw):
+    """One JSON line on stdout (Render app logs). Never names, codes, phones or emails: only timings, sources and reasons."""
+    try:
+        print(json.dumps({"t": datetime.now(timezone.utc).isoformat(timespec="seconds"), **kw}), flush=True)
+    except Exception:
+        pass
+
+
+def _fetch_index():
+    """Upcoming and recent bookings (checked out within 3 days or later), a few dozen rows, one or two Guesty calls."""
+    since = (datetime.now(TZ) - timedelta(days=3)).strftime("%Y-%m-%d")
+    flt = [{"field": "checkOut", "operator": "$gte", "value": since}, {"field": "status", "operator": "$in", "value": list(RL.OK_STATUS)}]
+    rows, skip = [], 0
+    for _ in range(10):
+        r = guesty("GET", f"/v1/reservations?limit=100&skip={skip}&fields={RES_FIELDS_Q}&filters={q(flt)}&sort=checkIn")
+        part = r.get("results") if isinstance(r, dict) else None
+        if part is None:
+            return None            # keep the old index; never replace it with an error
+        rows += part
+        if len(part) < 100:
+            break
+        skip += 100
+    return rows
+
+
+INDEX = RL.Index(_fetch_index, ttl=int(os.environ.get("LOOKUP_INDEX_TTL", "240")))
+
+
+def _index_loop():
+    while True:
+        t0 = time.time()
+        try:
+            INDEX.refresh(force=True)
+            _slog(evt="index_refresh", rows=len(INDEX.snapshot()), ms=int((time.time() - t0) * 1000))
+        except Exception as e:
+            _slog(evt="index_refresh_failed", err=type(e).__name__)
+        time.sleep(INDEX.ttl)
+
+
+def _g_rows(path):
+    try:
+        r = guesty("GET", path)
+    except Exception:
+        return []
+    if isinstance(r, dict) and "results" in r:
+        return r["results"] or []
+    if isinstance(r, dict) and r.get("_id"):
+        return [r]
+    return []
+
+
+def _feed_code_hints(code):
+    """Upstash/Enso feed first: the stored booking code for any spelling of the code the caller gave."""
+    c = RL.canonical(code)
+    if len(c) < 6:
+        return []
+    variants = []
+    for v in RL.code_query_values(code):
+        variants.append(re.sub(r"[^A-Z0-9-]", "", v.upper()))
+    hits = []
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            for rec in ex.map(lambda v: feed_store.get(v), variants[:6], timeout=2.5):
+                if rec and rec.get("reservation_id"):
+                    hits.append(str(rec["reservation_id"]))
+    except Exception:
+        pass
+    return list(dict.fromkeys(hits))
+
+
+def _live_candidates(args, caller_number):
+    """Live Guesty search on any key we have: confirmation code (several spellings), Guesty id, name pieces, check-in day, phone digits."""
+    name_toks = RL.norm(args.get("guest_name") or "").split()
+    paths = []
+
+    def add(flt, limit=50):
+        paths.append(f"/v1/reservations?limit={limit}&fields={RES_FIELDS_Q}&filters={q(flt)}&sort=-checkIn")
+
+    rid = RL.spoken_id(args.get("reservation_id") or "")
+    if rid:
+        paths.append(f"/v1/reservations/{rid}?fields={RES_FIELDS_Q}")
+    code = args.get("confirmation_code") or ""
+    code_vals = RL.code_query_values(code)
+    for hint in _feed_code_hints(code):
+        code_vals.insert(0, hint)
+    for v in list(dict.fromkeys(code_vals))[:6]:
+        add([{"field": "confirmationCode", "operator": "$contains", "value": v}])
+    if len(name_toks) >= 2:
+        add([{"field": "guest.fullName", "operator": "$contains", "value": name_toks[-1][:5] if len(name_toks[-1]) > 5 else name_toks[-1]}])
+        if len(name_toks[0]) >= 4:
+            add([{"field": "guest.fullName", "operator": "$contains", "value": name_toks[0][:4]}])
+    want = RL.parse_date(args.get("stay_date") or "", datetime.now(TZ).replace(tzinfo=None))
+    if want:
+        yrs = [want[2]] if want[2] else [datetime.now(TZ).year, datetime.now(TZ).year + 1]
+        for y in yrs:
+            try:
+                d0 = datetime(y, want[0], want[1])
+            except ValueError:
+                continue
+            for field in ("checkIn", "checkOut"):
+                add([{"field": field, "operator": "$gte", "value": d0.strftime("%Y-%m-%d")},
+                     {"field": field, "operator": "$lt", "value": (d0 + timedelta(days=1)).strftime("%Y-%m-%d")}])
+    digits = RL.norm_phone(args.get("phone") or "") or RL.norm_phone(caller_number)
+    if len(digits) == 10:
+        add([{"field": "guest.phone", "operator": "$contains", "value": digits[-4:]}])
+    paths = paths[:9]
+    rows = {}
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            for part in ex.map(_g_rows, paths, timeout=15):
+                for r in part:
+                    if r.get("_id"):
+                        rows[r["_id"]] = r
+    except Exception:
+        pass
+    return list(rows.values())
+
+
 def lookup_reservation(call_id, args, caller_number):
     """Verification rule (Brooks, Dec 3): the caller's FULL name must match the reservation, PLUS at least one more verifiable item:
     confirmation code, phone on file (said), caller ID matching the phone on file, check-in/out date, the home, or the email on file.
     strength 'strong' = full name + (confirmation code OR caller ID matches the phone on file). Needed for Wi-Fi, approvals, backup
-    codes and remote unlock. Caller ID can be spoofed, which is why codes and unlocks also have window, rate-limit and alert guards."""
+    codes and remote unlock. Caller ID can be spoofed, which is why codes and unlocks also have window, rate-limit and alert guards.
+
+    Matching is forgiving about speech-to-text (Dec 3 fix): names match on spelling/nickname slips (Hillary/Hilary), the confirmation
+    code ignores dashes, case, O/0 and spoken letters or NATO words, dates accept '12 4', 'December fourth' or 'tomorrow', and a Guesty
+    reservation id works too. Lookup order: in-memory index of upcoming bookings, then the Upstash feed hint, then a live Guesty search."""
     st = CALLS.setdefault(call_id, {"reservation": None, "failed": 0})
     if st["failed"] >= MAX_FAILED_LOOKUPS:
         return {"verified": False, "reason": "too_many_attempts", "say": "Stop trying lookups. Offer to transfer to Brooks or take a message."}
-    code = (args.get("confirmation_code") or "").strip().replace(" ", "")   # case varies by channel (HA-xxxx is mixed case)
+    t0 = time.time()
     name = (args.get("guest_name") or "").strip()
-    want_date = parse_date(args.get("stay_date") or "")
-    said_phone = norm_phone(args.get("phone") or "")
+    code = args.get("confirmation_code") or ""
+    rid = RL.spoken_id(args.get("reservation_id") or "")
+    want_date = RL.parse_date(args.get("stay_date") or "", datetime.now(TZ).replace(tzinfo=None))
+    said_phone = RL.norm_phone(args.get("phone") or "")
     said_email = (args.get("email") or "").strip().lower()
     said_home = august_client.norm_name(args.get("property") or "")
     if len(august_client.norm_name(name).split()) < 2:
         return {"verified": False, "reason": "need_full_name", "say": "Ask for the first and last name on the reservation, plus one more detail: the confirmation code, the phone number on it, the check-in date, or the email."}
-    if not (code or want_date or (said_phone and len(said_phone) == 10) or said_email or said_home or norm_phone(caller_number)):
+    if not (RL.canonical(code) or rid or want_date or (said_phone and len(said_phone) == 10) or said_email or said_home or RL.norm_phone(caller_number)):
         return {"verified": False, "reason": "need_one_more_detail", "say": "Ask for one more detail: confirmation code, the phone number on the reservation, the check-in date, or the email."}
-    fields = "_id status confirmationCode listingId checkInDateLocalized checkOutDateLocalized source guestsCount guest.fullName guest.phone guest.email listing.nickname listing.title"
-    last = re.split(r"\s+", name)[-1]
-    flt = [{"field": "guest.fullName", "operator": "$contains", "value": last}]
-    if code:
-        flt = [{"field": "confirmationCode", "operator": "$contains", "value": code}]
-    res = guesty("GET", f"/v1/reservations?limit=50&fields={urllib.parse.quote(fields)}&filters={q(flt)}&sort=-checkIn").get("results", [])
-    res = [r for r in res if r.get("status") in ("confirmed", "checked_in", "checked_out")]
-    ok = []
-    for r in res:
-        g = r.get("guest") or {}
-        if not full_name_matches(name, g.get("fullName") or ""):
-            continue
-        on_file = norm_phone(g.get("phone"))
-        items = []
-        if code and (r.get("confirmationCode") or "").lower() == code.lower():
-            items.append("code")
-        if said_phone and on_file and said_phone == on_file:
-            items.append("phone_said")
-        caller_ok = bool(on_file and on_file == norm_phone(caller_number))
-        if caller_ok:
-            items.append("caller_id")
-        if want_date and (date_matches(want_date, r.get("checkInDateLocalized")) or date_matches(want_date, r.get("checkOutDateLocalized"))):
-            items.append("date")
-        if said_email and said_email == (g.get("email") or "").strip().lower():
-            items.append("email")
-        lst = r.get("listing") or {}
-        mapped = august_client.map_listing(r.get("listingId"), lst.get("nickname")) or ""
-        if said_home and any(said_home in august_client.norm_name(x) or (august_client.norm_name(x) and august_client.norm_name(x) in said_home) for x in (mapped, lst.get("nickname"), lst.get("title")) if x):
-            items.append("home")
-        if items:
-            ok.append((r, items, on_file, caller_ok))
-    if code and not ok:
-        pass
-    if len(ok) != 1:
+    source = "index"
+    rows = INDEX.snapshot()
+    if not rows:
+        try:
+            INDEX.refresh(force=True)          # cold start only: the background loop normally has this ready
+        except Exception:
+            pass
+        rows = INDEX.snapshot()
+    else:
+        INDEX.refresh_async()
+    ok = RL.match_rows(rows, args, caller_number, home_mapper=august_client.map_listing)
+    pick, why = RL.pick_one(ok)
+    if not ok:
+        source = "live"
+        live = _live_candidates(args, caller_number)
+        INDEX.add(live)
+        ok = RL.match_rows(live, args, caller_number, home_mapper=august_client.map_listing)
+        pick, why = RL.pick_one(ok)
+    ms = int((time.time() - t0) * 1000)
+    if not pick:
         st["failed"] += 1
-        return {"verified": False, "reason": "no_match" if not ok else "ambiguous_ask_for_confirmation_code"}
-    r, items, on_file, caller_ok = ok[0]
-    strength = "strong" if ("code" in items or caller_ok) else "basic"
+        hint = {}
+        if why == "no_match":
+            near = RL.match_rows(rows, args, caller_number, home_mapper=august_client.map_listing, require_name=False)
+            if any(set(o["items"]) & {"id", "code", "code_lookalike", "phone_said", "caller_id"} for o in near):
+                hint["say"] = "I found nothing under that name. Ask the caller to spell the first and last name on the reservation, one letter at a time, then try again."
+            else:
+                hint["say"] = "Ask the caller to repeat the confirmation code slowly, letter by letter, or give the check-in date or the phone number on the reservation, then try again."
+        _slog(evt="lookup", ms=ms, source=source, verified=False, reason=why, has_code=bool(RL.canonical(code)), has_date=bool(want_date),
+              has_phone=bool(said_phone), has_id=bool(rid), n_rows=len(rows))
+        return {"verified": False, "reason": why, **hint}
+    r, items, on_file, caller_ok = pick["r"], pick["items"], pick["on_file"], pick["caller_ok"]
+    stren = RL.strength(items, caller_ok)
     st["reservation"] = {"id": r["_id"], "phone": on_file, "code": r.get("confirmationCode"), "listing_id": r.get("listingId"),
                          "nickname": (r.get("listing") or {}).get("nickname"), "check_in": r.get("checkInDateLocalized"),
-                         "check_out": r.get("checkOutDateLocalized"), "strength": strength, "status": r.get("status"),
+                         "check_out": r.get("checkOutDateLocalized"), "strength": stren, "status": r.get("status"),
                          "guest_name": (r.get("guest") or {}).get("fullName") or "", "verified_by": items}
+    _slog(evt="lookup", ms=ms, source=source, verified=True, strength=stren, items=items, name_match=pick["name"], n_rows=len(rows))
     return {
         "verified": True,
         "property": (r.get("listing") or {}).get("nickname") or (r.get("listing") or {}).get("title"),
@@ -166,10 +294,10 @@ def lookup_reservation(call_id, args, caller_number):
         "guests": r.get("guestsCount"),
         "phone_on_file_last2": on_file[-2:] if on_file else None,
         "caller_number_matches_file": caller_ok,
-        "verification_strength": strength,
+        "verification_strength": stren,
         "verified_by": items,
         "note": "Airbnb, Vrbo, Booking.com and Whimstay bookings follow that site's rules. Never read door, gate or lock codes. Wi-Fi only through get_wifi.",
-        **({"say_if_asked_for_wifi_or_codes": "That needs the confirmation code, or you calling from the phone number on the reservation. Ask for one of those."} if strength == "basic" else {}),
+        **({"say_if_asked_for_wifi_or_codes": "That needs the confirmation code, or you calling from the phone number on the reservation. Ask for one of those."} if stren == "basic" else {}),
     }
 
 
@@ -717,6 +845,7 @@ def forwarded_to_answerpoint(msg, transcript=""):
 
 
 _CUTS = (
+    re.compile(r"(?i)i'm going to escalate your call now"),
     re.compile(r"(?i)let me connect you to our answering service"),
     re.compile(r"(?i)i couldn't reach brooks just now\.\s*let me connect you"),
 )
@@ -940,6 +1069,9 @@ class H(BaseHTTPRequestHandler):
         call_id = call.get("id", "unknown")
         caller = (call.get("customer") or {}).get("number", "")
         t = msg.get("type")
+        if t == "status-update":
+            INDEX.refresh_async()          # a call just started: this request also wakes a sleeping free instance; keep the lookup index warm
+            return self._send(200, {})
         if t == "tool-calls":
             results = []
             for tc in msg.get("toolCallList", []):
@@ -947,6 +1079,7 @@ class H(BaseHTTPRequestHandler):
                 a = fn.get("arguments") or tc.get("arguments") or tc.get("parameters") or {}
                 if isinstance(a, str):
                     a = json.loads(a or "{}")
+                _t0 = time.time()
                 try:
                     if name == "lookup_reservation":
                         out = lookup_reservation(call_id, a, caller)
@@ -967,7 +1100,9 @@ class H(BaseHTTPRequestHandler):
                     else:
                         out = {"error": "unknown tool"}
                     results.append({"toolCallId": tc["id"], "result": json.dumps(out)})
+                    _slog(evt="tool", name=name, ms=int((time.time() - _t0) * 1000), call=call_id[-6:])
                 except Exception as e:     # always HTTP 200 with an error field
+                    _slog(evt="tool_error", name=name, err=type(e).__name__, ms=int((time.time() - _t0) * 1000), call=call_id[-6:])
                     results.append({"toolCallId": tc["id"], "error": f"tool failed ({type(e).__name__})"})
             return self._send(200, {"results": results})
         if t == "end-of-call-report":
@@ -982,4 +1117,5 @@ class H(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     if not SECRET:
         print("WARNING: VAPI_WEBHOOK_SECRET not set; /vapi answers 401 until it is set", file=sys.stderr)
+    threading.Thread(target=_index_loop, daemon=True).start()     # reservation index: ready before the first call, refreshed every few minutes
     ThreadingHTTPServer((os.environ.get("BIND", "127.0.0.1"), int(os.environ.get("PORT", "8787"))), H).serve_forever()
