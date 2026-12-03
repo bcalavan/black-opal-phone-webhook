@@ -35,6 +35,7 @@ class Base(unittest.TestCase):
         os.environ.pop("KILL_SWITCH", None)
         E.KILLED["on"] = False
         self.approved = []
+        self.cards = [{"idx": 0, "section": "bp_upsells", "label": "Early check-in", "has_deny": True, "early": True}]
         posts = [{"createdAt": "2026-11-27T23:35:14.676Z", "module": {"type": "email"}, "body": "x " + LINK},
                  {"createdAt": "2026-11-27T23:35:15.632Z", "module": {"type": "sms"}, "body": "y " + LINK},
                  {"createdAt": "2026-11-27T23:25:34.722Z", "module": {"type": "log"}, "body": "New guest reservation"}]
@@ -53,17 +54,17 @@ class Base(unittest.TestCase):
         self.view = view()
         self.patches = [mock.patch.object(E, "pass_view", lambda tok: self.view),
                         mock.patch.object(E, "configured", lambda: True),
-                        mock.patch.object(E, "pending_requests", lambda code: {"found": True, "pending": ["pending_checkin"], "ids": {"guest_id": "g", "booking_id": "b", "listing_id": "l"}}),
-                        mock.patch.object(E, "approve_request", self._approve),
+                        mock.patch.object(E, "host_actions", lambda code: {"found": True, "ids": {"guest_id": "g", "booking_id": "b"}, "items": list(self.cards), "_raw": [{}]}),
+                        mock.patch.object(E, "approve_host_action", self._approve),
                         mock.patch.object(S, "datetime", wraps=datetime)]
         for p in self.patches:
             p.start()
         mock.patch.object(S.time, "sleep", lambda s: None).start()
         mock.patch.object(S, "_warm_enso", lambda rsv=None: None).start()
 
-    def _approve(self, kind, ids):
-        self.approved.append(kind)
-        return {"ok": True, "dry_run": not E.writes_allowed(), "did": kind}
+    def _approve(self, code, idx, ha=None):
+        self.approved.append("early_checkin")
+        return {"ok": True, "dry_run": not E.writes_allowed(), "did": "approve"}
 
     def tearDown(self):
         S.guesty = self._g; S.LOG = self._log
@@ -107,6 +108,12 @@ class CheckinHelp(Base):
         self.assertEqual(S.checkin_help("c1", {})["early_checkin"]["state"], "not_found")
         self.view = view(fees=[dict(EARLY_ROW, purchased=False, status="unpaid")])
         self.assertEqual(S.checkin_help("c1", {})["early_checkin"]["state"], "not_bought")
+
+    def test_enso_product_type_checkin_counts_as_early_checkin(self):
+        self.view = view(fees=[{"name": "Arrive at noon", "category": "Upgrade", "product_type": "checkin", "purchased": True, "status": "paid"}])
+        self.assertEqual(S.checkin_help("c1", {})["early_checkin"]["state"], "pending")
+        self.view = view(fees=[{"name": "Depart at 2", "category": "Upgrade", "product_type": "checkout", "purchased": True, "status": "paid"}])
+        self.assertEqual(S.checkin_help("c1", {})["early_checkin"]["state"], "not_found")
 
     def test_late_checkout_row_is_not_early_checkin(self):
         self.view = view(fees=[dict(EARLY_ROW, name="Late check-out 2 PM", category="Late Check-out", product_type="late_checkout")])
@@ -225,17 +232,23 @@ class EarlyApproval(Base):
     def test_enso_error_flags_not_crashes(self):
         os.environ.update(ALLOW_WRITES="1", EARLY_CHECKIN_APPROVE_ENABLED="1")
 
-        def boom(kind, ids):
+        def boom(code, idx, ha=None):
             raise E.EnsoError("http_400")
-        with mock.patch.object(E, "approve_request", boom):
+        with mock.patch.object(E, "approve_host_action", boom):
             out = S.request_early_checkin_approval("c1", {})
         self.assertTrue(out["flagged"]); self.assertFalse(out["approved"]); self.assertEqual(out["reason"], "enso_error_http_400")
 
     def test_nothing_pending_in_enso_flags(self):
         os.environ.update(ALLOW_WRITES="1", EARLY_CHECKIN_APPROVE_ENABLED="1")
-        with mock.patch.object(E, "pending_requests", lambda c: {"found": True, "pending": [], "ids": {}}):
-            out = S.request_early_checkin_approval("c1", {})
+        self.cards = []
+        out = S.request_early_checkin_approval("c1", {})
         self.assertEqual(out["reason"], "nothing_pending_in_enso"); self.assertEqual(self.approved, [])
+
+    def test_two_early_cards_is_ambiguous(self):
+        os.environ.update(ALLOW_WRITES="1", EARLY_CHECKIN_APPROVE_ENABLED="1")
+        self.cards = [dict(self.cards[0]), dict(self.cards[0], idx=1)]
+        out = S.request_early_checkin_approval("c1", {})
+        self.assertEqual(out["reason"], "ambiguous_cards"); self.assertEqual(self.approved, [])
 
     def test_generic_approve_request_is_closed(self):
         os.environ.update(ALLOW_WRITES="1", EARLY_CHECKIN_APPROVE_ENABLED="1")
@@ -278,6 +291,51 @@ class PassViewParser(unittest.TestCase):
             def __exit__(self, *a): return False
         with mock.patch.object(E.urllib.request, "urlopen", lambda *a, **k: R(json.dumps(d).encode())):
             self.assertTrue(E.pass_view("tok")["check_in_button_available"])
+
+
+class HostActions(unittest.TestCase):
+    def setUp(self):
+        p = mock.patch.dict(os.environ, {"ENSO_PROVIDER": ""}); p.start(); self.addCleanup(p.stop)
+
+    def _fake(self, bookings):
+        row = {"guest_id": "G1", "name": "Hilary HA-OkFT36z"}
+        def get(path, params=None):
+            return {"guests": [row]} if path == "/guests" else {"guest": {}, "bookings": bookings}
+        return mock.patch.object(E, "_get", get)
+
+    def test_picks_the_right_booking_and_early_card(self):
+        card = {"label": "Approve Early Check-in 12 PM", "action_options": {"action_id": "approve_x", "sku_id": "S"}, "deny": {"action_options": {"action_id": "deny_x"}}}
+        late = {"label": "Late Check-out 2 PM", "action_options": {"action_id": "approve_y"}}
+        b1 = {"booking_id": "B1", "ota_confirmation_code": "HA-OkFT36z", "guest_id": "G1", "actions": {"bp_upsells": [card, late]}}
+        b2 = {"booking_id": "B2", "ota_confirmation_code": "OTHER", "guest_id": "G1", "actions": {"bp_upsells": [dict(card, label="Early Check-in other")]}}
+        with self._fake([b2, b1]):
+            ha = E.host_actions("HA-OkFT36z")
+        self.assertEqual(ha["ids"]["booking_id"], "B1")
+        self.assertEqual([i["early"] for i in ha["items"]], [True, False])
+        self.assertEqual(len(ha["_raw"]), 2)
+
+    def test_approve_posts_the_cards_own_action_options(self):
+        card = {"label": "Early Check-in", "action_options": {"action_id": "approve_x"}}
+        sent = []
+        b1 = {"booking_id": "B1", "ota_confirmation_code": "HA-OkFT36z", "guest_id": "G1", "actions": {"bp_upsells": [card]}}
+        with self._fake([b1]), mock.patch.dict(os.environ, {"ALLOW_WRITES": "1"}), mock.patch.object(E, "_post", lambda path, body: sent.append((path, body)) or {"ok": 1}):
+            ha = E.host_actions("HA-OkFT36z")
+            r = E.approve_host_action("HA-OkFT36z", 0, ha)
+        self.assertFalse(r["dry_run"]); self.assertEqual(sent, [("/actions", {"action": {"action_id": "approve_x"}, "booking_id": "B1", "guest_id": "G1"})])
+
+    def test_dry_run_when_writes_off(self):
+        card = {"label": "Early Check-in", "action_options": {"action_id": "approve_x"}}
+        sent = []
+        b1 = {"booking_id": "B1", "ota_confirmation_code": "HA-OkFT36z", "guest_id": "G1", "actions": {"bp_upsells": [card]}}
+        with self._fake([b1]), mock.patch.dict(os.environ, {"ALLOW_WRITES": "0"}), mock.patch.object(E, "_post", lambda path, body: sent.append(1)):
+            ha = E.host_actions("HA-OkFT36z")
+            r = E.approve_host_action("HA-OkFT36z", 0, ha)
+        self.assertTrue(r["dry_run"]); self.assertEqual(sent, [])
+
+    def test_two_bookings_without_a_match_is_not_guessed(self):
+        bks = [{"booking_id": "B1", "ota_confirmation_code": "X1", "actions": {}}, {"booking_id": "B2", "ota_confirmation_code": "X2", "actions": {}}]
+        with self._fake(bks):
+            self.assertEqual(E.host_actions("HA-OkFT36z")["found"], False)
 
 
 if __name__ == "__main__":

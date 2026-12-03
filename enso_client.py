@@ -476,39 +476,45 @@ def _find_booking(code):
 
 
 def host_actions(code):
-    """The console's own pending 'Approve / Decline' cards for one booking, as the console reads them: GET /guests/{id}, then the booking's
-    actions.{booking_actions,bp_actions,bp_upsells,bp_fees}. Returns {'found', 'ids', 'items': [{section, label, has_deny, early}]} and keeps the
-    raw action objects in '_raw' (never logged or returned to a caller)."""
-    row, gid, bid = _find_booking(code)
+    """The console's own pending 'Approve / Decline' cards for ONE booking, as the console reads them: GET /guests/{id}, pick the booking whose
+    confirmation code matches, then its actions.{booking_actions,bp_actions,bp_upsells,bp_fees}. Returns {'found', 'ids', 'items': [{idx, section,
+    label, has_deny, early}]}; the raw card objects stay in '_raw' (in memory only, never logged or returned to a caller)."""
+    row, gid, _bid = _find_booking(code)
     if not (row and gid):
         return {"found": False}
     g = _get(f"/guests/{urllib.parse.quote(gid)}")
+    bks = g.get("bookings") if isinstance(g, dict) else None
+    bks = [b for b in (bks or []) if isinstance(b, dict)]
+    want = re.sub(r"[^A-Za-z0-9]", "", code).upper()
+    pick = [b for b in bks if want and want in re.sub(r"[^A-Za-z0-9]", "", json.dumps({k: b.get(k) for k in ("ota_confirmation_code", "integration_booking_id", "id", "booking_id")})).upper()]
+    if not pick and len(bks) == 1:
+        pick = bks
+    if len(pick) != 1:
+        return {"found": False, "reason": "booking_not_unique"}
+    b = pick[0]
+    acts = b.get("actions") if isinstance(b.get("actions"), dict) else {}
     items, raw = [], []
-    bookings = []
-    for k, v in _walk(g):
-        if k == "actions" and isinstance(v, dict):
-            bookings.append(v)
-    for acts in bookings:
-        for sec in ("booking_actions", "bp_actions", "bp_upsells", "bp_fees"):
-            for it in acts.get(sec) or []:
-                if isinstance(it, dict):
-                    blob = json.dumps(it)
-                    items.append({"section": sec, "label": str(it.get("label") or "")[:80], "has_deny": bool(it.get("deny")),
-                                  "early": bool(re.search(r"early|check.?in", blob, re.I)) and not re.search(r"late|check.?out", str(it.get("label") or ""), re.I)})
-                    raw.append(it)
-    return {"found": True, "ids": {"guest_id": gid, "booking_id": bid}, "items": items, "_raw": raw}
+    for sec in ("booking_actions", "bp_actions", "bp_upsells", "bp_fees"):
+        for it in acts.get(sec) or []:
+            if isinstance(it, dict):
+                label, blob = str(it.get("label") or ""), json.dumps(it)
+                early = (bool(re.search(r"early", label, re.I)) or (sec == "bp_upsells" and bool(re.search(r"early|check.?in", blob, re.I)))) \
+                    and not re.search(r"late|check.?out|verif", label, re.I)
+                items.append({"idx": len(raw), "section": sec, "label": label[:80], "has_deny": bool(it.get("deny")), "early": early})
+                raw.append(it)
+    return {"found": True, "ids": {"guest_id": b.get("guest_id") or gid, "booking_id": b.get("booking_id")}, "items": items, "_raw": raw}
 
 
-def approve_host_action(code, index):
+def approve_host_action(code, index, ha=None):
     """POST /actions exactly as the console's Approve button does: body {action: <the card's action_options>, booking_id, guest_id}.
-    DRY RUN unless ALLOW_WRITES=1 (and no kill switch)."""
-    ha = host_actions(code)
-    if not ha.get("found") or index is None or index >= len(ha["_raw"]):
+    DRY RUN unless ALLOW_WRITES=1 (and no kill switch). Pass ha= (from host_actions) to avoid re-reading Enso."""
+    ha = ha or host_actions(code)
+    if not ha.get("found") or index is None or index >= len(ha.get("_raw") or []):
         return {"ok": False, "reason": "action_not_found"}
     it = ha["_raw"][index]
     conf = it.get("confirm") if isinstance(it.get("confirm"), dict) else None
     opts = (conf or {}).get("action_options") or it.get("action_options") or it
-    body = {"action": opts, "booking_id": ha["ids"]["booking_id"], "guest_id": ha["ids"]["guest_id"]}
+    body = {"action": opts, "booking_id": ha["ids"].get("booking_id"), "guest_id": ha["ids"].get("guest_id")}
     if not all([body["booking_id"], body["guest_id"]]):
         return {"ok": False, "reason": "missing_enso_ids"}
-    return {"ok": True, **_write("/actions", body, "approve host action")}
+    return {"ok": True, **_write("/actions", body, "approve early check-in card")}

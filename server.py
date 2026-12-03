@@ -836,16 +836,20 @@ def _pass(rsv, link, fresh=False):
     return v
 
 
-ENSO_PENDING = {}      # reservation id -> (time, pending_requests result): 2 minute cache; also warms the Enso login (a cold login takes about 8 s)
+ENSO_PENDING = {}      # reservation id -> (time, enso_client.host_actions result): 2 minute cache; also warms the Enso login (a cold login takes about 8 s)
 
 
 def _pending(rsv, fresh=False):
     hit = ENSO_PENDING.get(rsv["id"])
     if hit and not fresh and time.time() - hit[0] < 120:
         return hit[1]
-    p = enso_client.pending_requests(rsv.get("code"))
+    p = enso_client.host_actions(rsv.get("code"))
     ENSO_PENDING[rsv["id"]] = (time.time(), p)
     return p
+
+
+def _early_cards(ha):
+    return [it["idx"] for it in (ha.get("items") or []) if it.get("early")]
 
 
 def _warm_enso(rsv=None):
@@ -865,7 +869,7 @@ def _early_state(view, std):
     not_bought: the row exists but isn't paid. not_found: no early check-in row on the pass (guest may still have paid; Enso login needed to be sure)."""
     ci, early = view.get("check_in_at"), None
     for f in view.get("fees") or []:
-        if re.search(r"early", f"{f['name']} {f['category']} {f['product_type']}", re.I) and not re.search(r"late", f["name"], re.I):
+        if (re.search(r"early", f"{f['name']} {f['category']} {f['product_type']}", re.I) or f["product_type"] == "checkin") and not re.search(r"late|check.?out", f["name"], re.I):
             early = f
     std_t = None
     m = re.match(r"(\d{1,2}):(\d{2})", std or "")
@@ -1054,14 +1058,15 @@ def request_early_checkin_approval(call_id, args):
         out.update(flagged=True, reason="rate_limited", say=FLAGGED_SAY)
         return out
     try:
-        p = _pending(rsv)
-        if not p.get("found") or "pending_checkin" not in p.get("pending", []):
-            p = _pending(rsv, fresh=True)         # re-read once before deciding nothing is pending
-        if not p.get("found") or "pending_checkin" not in p.get("pending", []):
-            flag_for_team("early_checkin", rsv, "no pending early check-in request found in Enso")
-            out.update(flagged=True, reason="nothing_pending_in_enso", say=FLAGGED_SAY)
+        ha = _pending(rsv)
+        if not _early_cards(ha):
+            ha = _pending(rsv, fresh=True)        # re-read once before deciding nothing is pending
+        cards = _early_cards(ha)
+        if len(cards) != 1:
+            flag_for_team("early_checkin", rsv, "no pending early check-in card in Enso" if not cards else "more than one early check-in card in Enso")
+            out.update(flagged=True, reason="nothing_pending_in_enso" if not cards else "ambiguous_cards", say=FLAGGED_SAY)
             return out
-        r = enso_client.approve_request("early_checkin", p.get("ids") or {})
+        r = enso_client.approve_host_action(rsv.get("code"), cards[0], ha)
     except enso_client.EnsoError as e:
         flag_for_team("early_checkin", rsv, f"Enso approval failed ({e.code})")
         out.update(flagged=True, reason=f"enso_error_{e.code}", say=FLAGGED_SAY)
