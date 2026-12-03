@@ -1060,6 +1060,9 @@ class H(BaseHTTPRequestHandler):
             return self._enso_feed()
         if self.path == "/admin/enrich-feed":
             return self._admin_enrich()
+        if self.path in ("/", "/keepalive"):
+            INDEX.refresh_async()          # QStash/GitHub keep-alive ping: keeps the free instance awake and the lookup index warm
+            return self._send(200, {"ok": True})
         if self.path != "/vapi":
             return self._send(404, {})
         if not SECRET or not hmac.compare_digest(self.headers.get("X-Vapi-Secret", ""), SECRET):
