@@ -42,11 +42,64 @@ CALLS = {}            # call.id -> {"reservation": {...}, "failed": int}
 LOCK = threading.Lock()
 
 
+GUESTY_TOKEN_FILE = os.path.join(os.environ.get("GUESTY_TOKEN_DIR", "/tmp/guesty"), "token.json")
+GUESTY_TOKEN_KEY = "bo_guesty_token_v1"
+_TOKEN_SYNCED = {"exp": 0, "checked": 0.0}
+
+
+def _token_exp(path=None):
+    try:
+        return int(json.load(open(path or GUESTY_TOKEN_FILE)).get("exp") or 0)
+    except Exception:
+        return 0
+
+
+def _token_from_store():
+    """Guesty allows only a handful of Open API tokens per day, and every redeploy starts with an empty /tmp. Keep the one token in the encrypted store so
+    every instance and every deploy shares it (gapi.sh then finds a valid token.json and never asks Guesty for a new one)."""
+    if not feed_store.external_ready() or _token_exp() > time.time() + 600:
+        return
+    if time.time() - _TOKEN_SYNCED["checked"] < 20:
+        return
+    _TOKEN_SYNCED["checked"] = time.time()
+    try:
+        blob = feed_store._redis(["GET", GUESTY_TOKEN_KEY])
+        if not blob:
+            return
+        t = json.loads(feed_store._enc().decrypt(blob.encode()))
+        if int(t.get("exp") or 0) > time.time() + 600:
+            os.makedirs(os.path.dirname(GUESTY_TOKEN_FILE), exist_ok=True)
+            fd = os.open(GUESTY_TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
+                json.dump(t, f)
+            _TOKEN_SYNCED["exp"] = int(t["exp"])
+    except Exception as e:
+        _slog(evt="guesty_token_load_failed", err=type(e).__name__)
+
+
+def _token_to_store():
+    """After a call that minted a new token, save it for everyone else."""
+    exp = _token_exp()
+    if not feed_store.external_ready() or exp <= _TOKEN_SYNCED["exp"] or exp <= time.time() + 600:
+        return
+    try:
+        t = json.load(open(GUESTY_TOKEN_FILE))
+        feed_store._redis(["SET", GUESTY_TOKEN_KEY, feed_store._enc().encrypt(json.dumps(t).encode()).decode(), "EX", "90000"])
+        _TOKEN_SYNCED["exp"] = exp
+    except Exception as e:
+        _slog(evt="guesty_token_save_failed", err=type(e).__name__)
+
+
 def guesty(method, path, body=None):
     cmd = [GAPI, method, path]
     if body is not None:
         cmd += ["-H", "Content-Type: application/json", "--data", json.dumps(body)]
-    out = subprocess.run(cmd, capture_output=True, text=True, timeout=20).stdout
+    _token_from_store()
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+    if p.stderr.strip():
+        _slog(evt="guesty_call_error", err=p.stderr.strip()[:160])          # gapi.sh never prints the token; token errors name only the limit
+    _token_to_store()
+    out = p.stdout
     return json.loads(out) if out.strip() else {}
 
 
