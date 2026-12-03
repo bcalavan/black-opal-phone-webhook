@@ -1,0 +1,25 @@
+# Render Blueprint for the Black Opal phone-agent webhook. FREE plan, no card needed. No secret values live in this file:
+# every `sync: false` variable is filled in the Render dashboard (or via the Render connector) at deploy time.
+services:
+  - type: web
+    name: black-opal-phone-webhook
+    runtime: docker
+    plan: free
+    region: ohio
+    autoDeployTrigger: "off"
+    healthCheckPath: /
+    envVars:
+      - {key: ALLOW_WRITES, value: "0"}
+      - {key: LOCK_TOOLS_ENABLED, value: "0"}
+      - {key: KILL_SWITCH, value: "0"}
+      - {key: PROPERTY_TZ, value: America/Chicago}
+      - {key: VAPI_WEBHOOK_SECRET, sync: false}
+      - {key: ADMIN_SECRET, sync: false}
+      - {key: GUESTY_CLIENT_ID, sync: false}
+      - {key: GUESTY_CLIENT_SECRET, sync: false}
+      - {key: ENSO_USER, sync: false}
+      - {key: ENSO_PASSWORD, sync: false}
+      - {key: NOTIFY_WEBHOOK_URL, sync: false}
+      - {key: LISTING_MAP_JSON, sync: false}   # Guesty listing id -> property name; kept out of the public repo
+      # SEND_ENABLED is deliberately NOT set: boarding-pass texts stay a dry run.
+      # AUGUST_PROVIDER / AUGUST_PASSWORD / AUGUST_INSTALL_ID are added later only if Brooks approves live August checks.

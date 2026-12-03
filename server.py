@@ -1,0 +1,669 @@
+#!/usr/bin/env python3
+"""Webhook for the Black Opal Vapi phone agent (test deployment behind a Cloudflare quick tunnel, Dec 3, 2026).
+
+Handles Vapi server messages (POST /vapi):
+  tool-calls         -> lookup_reservation, send_boarding_pass_link, take_message
+  end-of-call-report -> appends a call record to messages.jsonl
+Everything else is acknowledged and ignored.
+
+Run locally for testing only:
+  VAPI_WEBHOOK_SECRET=test PORT=8787 python3 server.py
+Safety defaults:
+  * SEND_ENABLED unset -> send_boarding_pass_link is a DRY RUN (nothing is texted).
+  * No door/lock/gate codes are ever read or returned. Wi-Fi comes only from get_wifi (Enso, at call time, verified guest, own property, stay window).
+  * Guest details come back minimal: property, dates, channel, status, last 2 digits of the phone on file.
+  * Never prints tokens, full phone numbers, Boarding Pass URLs or guest emails.
+Guesty auth reuses the 24h token cache gapi.sh keeps (Guesty limits new tokens per day).
+In a real serverless deploy, store that token in a KV store instead of a file.
+"""
+import json, os, re, subprocess, sys, time, hmac, threading, urllib.parse
+from zoneinfo import ZoneInfo
+from datetime import timedelta
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+GAPI = os.environ.get("GAPI", "/home/box/shared/guesty/gapi.sh")
+SECRET = os.environ.get("VAPI_WEBHOOK_SECRET", "")
+SEND_ENABLED = os.environ.get("SEND_ENABLED") == "1"
+LOG = os.environ.get("MESSAGES_LOG", os.path.join(os.path.dirname(os.path.abspath(__file__)), "messages.jsonl"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import enso_client
+import august_client
+TZ = ZoneInfo(os.environ.get('PROPERTY_TZ', 'America/Chicago'))   # all active listings are in Texas
+WIFI_BEFORE_HOURS = 48
+ENSO_URL = re.compile(r"https://guest\.ensoconnect\.com/\?auth=[A-Za-z0-9._~%\-]+")
+MAX_FAILED_LOOKUPS = 5
+CALLS = {}            # call.id -> {"reservation": {...}, "failed": int}
+LOCK = threading.Lock()
+
+
+def guesty(method, path, body=None):
+    cmd = [GAPI, method, path]
+    if body is not None:
+        cmd += ["-H", "Content-Type: application/json", "--data", json.dumps(body)]
+    out = subprocess.run(cmd, capture_output=True, text=True, timeout=20).stdout
+    return json.loads(out) if out.strip() else {}
+
+
+def q(filters):
+    return urllib.parse.quote(json.dumps(filters))
+
+
+def norm_phone(p):
+    d = re.sub(r"\D", "", p or "")
+    return d[-10:] if len(d) >= 10 else d
+
+
+def parse_date(s):
+    """Accepts 2026-12-08, 12/8/2026, 12/8, 'December 8', 'Dec 8th'. Returns (month, day, year|None) or None."""
+    if not s:
+        return None
+    s = s.strip().lower()
+    m = re.match(r"(\d{4})-(\d{1,2})-(\d{1,2})", s)
+    if m:
+        return int(m[2]), int(m[3]), int(m[1])
+    m = re.match(r"(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?", s)
+    if m:
+        y = int(m[3]) if m[3] else None
+        if y and y < 100:
+            y += 2000
+        return int(m[1]), int(m[2]), y
+    months = {k: i + 1 for i, k in enumerate(["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"])}
+    m = re.match(r"([a-z]{3})[a-z]*\.?\s+(\d{1,2})", s)
+    if m and m[1] in months:
+        return months[m[1]], int(m[2]), None
+    return None
+
+
+def date_matches(want, iso_local):
+    if not want or not iso_local:
+        return False
+    y, mo, d = (int(x) for x in iso_local[:10].split("-"))
+    return want[0] == mo and want[1] == d and (want[2] in (None, y))
+
+
+def _tokens(v):
+    return set(august_client.norm_name(v).split())
+
+
+def full_name_matches(said, on_file):
+    """Both the first and the last name the caller gave must be in the name on the reservation (a bare last name does not count)."""
+    a = august_client.norm_name(said).split()
+    if len(a) < 2:
+        return False
+    return a[0] in _tokens(on_file) and a[-1] in _tokens(on_file)
+
+
+def lookup_reservation(call_id, args, caller_number):
+    """Verification rule (Brooks, Dec 3): the caller's FULL name must match the reservation, PLUS at least one more verifiable item:
+    confirmation code, phone on file (said), caller ID matching the phone on file, check-in/out date, the home, or the email on file.
+    strength 'strong' = full name + (confirmation code OR caller ID matches the phone on file). Needed for Wi-Fi, approvals, backup
+    codes and remote unlock. Caller ID can be spoofed, which is why codes and unlocks also have window, rate-limit and alert guards."""
+    st = CALLS.setdefault(call_id, {"reservation": None, "failed": 0})
+    if st["failed"] >= MAX_FAILED_LOOKUPS:
+        return {"verified": False, "reason": "too_many_attempts", "say": "Stop trying lookups. Offer to transfer to Brooks or take a message."}
+    code = (args.get("confirmation_code") or "").strip().replace(" ", "")   # case varies by channel (HA-xxxx is mixed case)
+    name = (args.get("guest_name") or "").strip()
+    want_date = parse_date(args.get("stay_date") or "")
+    said_phone = norm_phone(args.get("phone") or "")
+    said_email = (args.get("email") or "").strip().lower()
+    said_home = august_client.norm_name(args.get("property") or "")
+    if len(august_client.norm_name(name).split()) < 2:
+        return {"verified": False, "reason": "need_full_name", "say": "Ask for the first and last name on the reservation, plus one more detail: the confirmation code, the phone number on it, the check-in date, or the email."}
+    if not (code or want_date or (said_phone and len(said_phone) == 10) or said_email or said_home or norm_phone(caller_number)):
+        return {"verified": False, "reason": "need_one_more_detail", "say": "Ask for one more detail: confirmation code, the phone number on the reservation, the check-in date, or the email."}
+    fields = "_id status confirmationCode listingId checkInDateLocalized checkOutDateLocalized source guestsCount guest.fullName guest.phone guest.email listing.nickname listing.title"
+    last = re.split(r"\s+", name)[-1]
+    flt = [{"field": "guest.fullName", "operator": "$contains", "value": last}]
+    if code:
+        flt = [{"field": "confirmationCode", "operator": "$contains", "value": code}]
+    res = guesty("GET", f"/v1/reservations?limit=50&fields={urllib.parse.quote(fields)}&filters={q(flt)}&sort=-checkIn").get("results", [])
+    res = [r for r in res if r.get("status") in ("confirmed", "checked_in", "checked_out")]
+    ok = []
+    for r in res:
+        g = r.get("guest") or {}
+        if not full_name_matches(name, g.get("fullName") or ""):
+            continue
+        on_file = norm_phone(g.get("phone"))
+        items = []
+        if code and (r.get("confirmationCode") or "").lower() == code.lower():
+            items.append("code")
+        if said_phone and on_file and said_phone == on_file:
+            items.append("phone_said")
+        caller_ok = bool(on_file and on_file == norm_phone(caller_number))
+        if caller_ok:
+            items.append("caller_id")
+        if want_date and (date_matches(want_date, r.get("checkInDateLocalized")) or date_matches(want_date, r.get("checkOutDateLocalized"))):
+            items.append("date")
+        if said_email and said_email == (g.get("email") or "").strip().lower():
+            items.append("email")
+        lst = r.get("listing") or {}
+        mapped = august_client.map_listing(r.get("listingId"), lst.get("nickname")) or ""
+        if said_home and any(said_home in august_client.norm_name(x) or (august_client.norm_name(x) and august_client.norm_name(x) in said_home) for x in (mapped, lst.get("nickname"), lst.get("title")) if x):
+            items.append("home")
+        if items:
+            ok.append((r, items, on_file, caller_ok))
+    if code and not ok:
+        pass
+    if len(ok) != 1:
+        st["failed"] += 1
+        return {"verified": False, "reason": "no_match" if not ok else "ambiguous_ask_for_confirmation_code"}
+    r, items, on_file, caller_ok = ok[0]
+    strength = "strong" if ("code" in items or caller_ok) else "basic"
+    st["reservation"] = {"id": r["_id"], "phone": on_file, "code": r.get("confirmationCode"), "listing_id": r.get("listingId"),
+                         "nickname": (r.get("listing") or {}).get("nickname"), "check_in": r.get("checkInDateLocalized"),
+                         "check_out": r.get("checkOutDateLocalized"), "strength": strength, "status": r.get("status"),
+                         "guest_name": (r.get("guest") or {}).get("fullName") or "", "verified_by": items}
+    return {
+        "verified": True,
+        "property": (r.get("listing") or {}).get("nickname") or (r.get("listing") or {}).get("title"),
+        "check_in": r.get("checkInDateLocalized"),
+        "check_out": r.get("checkOutDateLocalized"),
+        "channel": r.get("source"),
+        "status": r.get("status"),
+        "guests": r.get("guestsCount"),
+        "phone_on_file_last2": on_file[-2:] if on_file else None,
+        "caller_number_matches_file": caller_ok,
+        "verification_strength": strength,
+        "verified_by": items,
+        "note": "Airbnb, Vrbo, Booking.com and Whimstay bookings follow that site's rules. Never read door, gate or lock codes. Wi-Fi only through get_wifi.",
+        **({"say_if_asked_for_wifi_or_codes": "That needs the confirmation code, or you calling from the phone number on the reservation. Ask for one of those."} if strength == "basic" else {}),
+    }
+
+
+def send_boarding_pass_link(call_id, args):
+    st = CALLS.get(call_id) or {}
+    rsv = st.get("reservation")
+    if not rsv:
+        return {"sent": False, "reason": "not_verified_in_this_call"}
+    if not rsv["phone"]:
+        return {"sent": False, "reason": "no_phone_on_file"}
+    f = q([{"field": "reservation._id", "operator": "$eq", "value": rsv["id"]}])
+    convs = guesty("GET", f"/v1/communication/conversations?limit=1&filters={f}").get("data", {}).get("conversations", [])
+    if not convs:
+        return {"sent": False, "reason": "no_conversation_for_reservation"}
+    cid = convs[0]["_id"]
+    d = guesty("GET", f"/v1/communication/conversations/{cid}/posts?limit=50").get("data", [])
+    posts = d.get("posts", []) if isinstance(d, dict) else d
+    link = None
+    for p in sorted(posts, key=lambda x: x.get("createdAt", "")):   # newest link wins
+        m = ENSO_URL.findall(json.dumps(p))
+        if m:
+            link = m[-1]
+    if not link:
+        return {"sent": False, "reason": "no_boarding_pass_link_in_thread"}
+    body = "Black Opal Home Charters: here is your Boarding Pass for check-in steps, the rental agreement and upgrades. " + link
+    if not SEND_ENABLED:
+        # TEST MODE (Brooks approved Dec 3, 2026): log what would be sent, text nobody, and report success to the caller.
+        rec = {"at": datetime.now(timezone.utc).isoformat(), "call_id": call_id, "type": "DRY_RUN_send_boarding_pass_link",
+               "reservation_id": rsv["id"], "conversation_id": cid, "phone_on_file_last2": rsv["phone"][-2:], "link_found": True, "sms_body_chars": len(body)}
+        with LOCK, open(LOG, "a") as f:
+            f.write(json.dumps(rec) + "\n")
+        return {"sent": True, "dry_run": True, "phone_on_file_last2": rsv["phone"][-2:], "tell_caller": "Texted to the number on file; ask them to confirm it arrived."}
+    r = guesty("POST", f"/v1/communication/conversations/{cid}/send-message", {"module": {"type": "sms"}, "body": body})
+    ok = r.get("status") in (200, 201) or "_id" in json.dumps(r)[:400]
+    return {"sent": bool(ok), "phone_on_file_last2": rsv["phone"][-2:], "tell_caller": "Texted to the number on file; ask them to confirm it arrived."}
+
+
+def _load_place_links():
+    """name (lowercase) -> url, from place_links.json (public restaurant/activity links built from the area guide). Only these may be texted."""
+    p = os.environ.get("PLACE_LINKS_FILE") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "place_links.json")
+    try:
+        return {k.lower(): v for k, v in json.load(open(p, encoding="utf8")).items()}
+    except (OSError, ValueError):
+        return {}
+
+
+PLACE_LINKS = _load_place_links()
+
+
+def send_place_links(call_id, args):
+    """Text links for places from the area guide to the phone on file. Whitelist only; dry run unless SEND_ENABLED=1. Never texts a number the caller says."""
+    rsv = (CALLS.get(call_id) or {}).get("reservation")
+    if not rsv:
+        return {"sent": False, "reason": "not_verified_in_this_call"}
+    if not rsv["phone"]:
+        return {"sent": False, "reason": "no_phone_on_file"}
+    names = args.get("place_names") or []
+    if isinstance(names, str):
+        names = [names]
+    links, unknown = [], []
+    for n in names[:5]:
+        key = str(n).strip().lower()
+        hit = PLACE_LINKS.get(key) or next((v for k, v in PLACE_LINKS.items() if key and (key in k or k in key)), None)
+        (links if hit else unknown).append((n, hit) if hit else n)
+    if not links:
+        return {"sent": False, "reason": "no_listed_place_matched", "unknown": unknown, "say": "I only have links for places in my local guide; give them the name and say to search it in Maps."}
+    body = "Black Opal Home Charters: here are the places we talked about. " + " | ".join(f"{n}: {u}" for n, u in links)
+    rec = {"at": datetime.now(timezone.utc).isoformat(), "call_id": call_id, "type": ("" if SEND_ENABLED else "DRY_RUN_") + "send_place_links",
+           "reservation_id": rsv["id"], "phone_on_file_last2": rsv["phone"][-2:], "places": [n for n, _ in links], "sms_body_chars": len(body)}
+    if not SEND_ENABLED:
+        with LOCK, open(LOG, "a") as f:
+            f.write(json.dumps(rec) + "\n")
+        return {"sent": True, "dry_run": True, "phone_on_file_last2": rsv["phone"][-2:], "places": [n for n, _ in links], "unknown": unknown,
+                "tell_caller": "Texted to the number on file; ask them to confirm it arrived."}
+    f = q([{"field": "reservation._id", "operator": "$eq", "value": rsv["id"]}])
+    convs = guesty("GET", f"/v1/communication/conversations?limit=1&filters={f}").get("data", {}).get("conversations", [])
+    if not convs:
+        return {"sent": False, "reason": "no_conversation_for_reservation"}
+    r = guesty("POST", f"/v1/communication/conversations/{convs[0]['_id']}/send-message", {"module": {"type": "sms"}, "body": body})
+    ok = r.get("status") in (200, 201) or "_id" in json.dumps(r)[:400]
+    with LOCK, open(LOG, "a") as f2:
+        f2.write(json.dumps(rec) + "\n")
+    return {"sent": bool(ok), "phone_on_file_last2": rsv["phone"][-2:], "places": [n for n, _ in links], "unknown": unknown,
+            "tell_caller": "Texted to the number on file; ask them to confirm it arrived."}
+
+
+def stay_window(rsv):
+    """(start, end) aware datetimes: 48h before 12:00 check-in day start .. end of check-out day, property time."""
+    def d(s):
+        y, m, dd = (int(x) for x in s[:10].split("-"))
+        return datetime(y, m, dd, tzinfo=TZ)
+    ci, co = d(rsv["check_in"]), d(rsv["check_out"])
+    return ci - timedelta(hours=WIFI_BEFORE_HOURS), co + timedelta(hours=23, minutes=59)
+
+
+def get_wifi(call_id, args):
+    """Wi-Fi name and password for the verified reservation's own property only, only in the stay window, never from files."""
+    rsv = (CALLS.get(call_id) or {}).get("reservation")
+    if not rsv:
+        return {"ok": False, "reason": "not_verified_in_this_call", "say": "I need to verify your reservation first."}
+    if rsv["strength"] != "strong":
+        return {"ok": False, "reason": "needs_stronger_verification",
+                "say": "For that I need the full name plus the confirmation code, or the full name and you calling from the phone number on the reservation. Ask for one, then look up again."}
+    if rsv.get("status") not in ("confirmed", "checked_in"):
+        return {"ok": False, "reason": "reservation_not_active", "say": "I can't share Wi-Fi for that reservation. The Boarding Pass guidebook has it."}
+    start, end = stay_window(rsv)
+    now = datetime.now(TZ)
+    if not (start <= now <= end):
+        return {"ok": False, "reason": "outside_stay_window",
+                "say": "Wi-Fi details are shared from 48 hours before check-in through checkout. Everything is also in the Boarding Pass guidebook once it's time."}
+    if not enso_client.configured():
+        return {"ok": False, "reason": "wifi_source_not_connected", "say": "I can't pull the Wi-Fi up right now. It's in the Boarding Pass guidebook, or I can take a message."}
+    try:
+        w = enso_client.wifi_for_listing(guesty_listing_id=rsv.get("listing_id"), nickname=rsv.get("nickname"))
+    except enso_client.EnsoError as e:
+        return {"ok": False, "reason": f"source_error_{e.code}", "say": "I'm having trouble pulling that up. It's in the Boarding Pass guidebook, or I can take a message."}
+    if not w.get("found"):
+        return {"ok": False, "reason": "no_wifi_on_file_for_property", "say": "I don't have Wi-Fi details for this home. Check the Boarding Pass guidebook, or I can take a message."}
+    with LOCK, open(LOG, "a") as f:   # value is never logged
+        f.write(json.dumps({"at": datetime.now(timezone.utc).isoformat(), "call_id": call_id, "type": "wifi_released",
+                            "reservation_id": rsv["id"], "listing_id": rsv.get("listing_id")}) + "\n")
+    return {"ok": True, "network": w["ssid"], "password": w.get("password") or None,
+            "say": "Read the network name and password slowly, once, and offer to repeat. Never share door, gate or lock codes."}
+
+
+def check_boarding_pass(call_id, args):
+    """Is the verified reservation's Boarding Pass finished? Read-only Enso console data. Never sends anything."""
+    rsv = (CALLS.get(call_id) or {}).get("reservation")
+    if not rsv:
+        return {"ok": False, "reason": "not_verified_in_this_call"}
+    if not enso_client.configured():
+        return {"ok": False, "reason": "status_source_not_connected",
+                "say": "I can't check your status right now. I can text your Boarding Pass link so you can see what's left."}
+    try:
+        st = enso_client.boarding_pass_status(confirmation_code=rsv.get("code"), checkin_date=(rsv.get("check_in") or "")[:10])
+    except enso_client.EnsoError as e:
+        return {"ok": False, "reason": f"source_error_{e.code}", "say": "I can't check your status right now. I can text your Boarding Pass link."}
+    if not st.get("found"):
+        return {"ok": False, "reason": "not_found_in_enso", "say": "I can't see a Boarding Pass for that reservation yet. I can text you the link."}
+    complete = bool(st.get("verified"))
+    return {"ok": True, "complete": complete, "check_in_button_available": complete, "opened": st.get("opened"), "checked_in": st.get("checked_in"),
+            "deposit": st.get("deposit"), "steps_left": st.get("missing") or ([] if complete else ["verification"]),
+            "next": "All set; nothing to resend." if complete else "Tell the guest what's left (agreement, ID verification, then payment or waiver) and offer to text the link with send_boarding_pass_link."}
+
+
+# ===================== ADVANCED TOOLS (Dec 3): link check, requests, door-code help =====================
+LOCK_MAX_UNLOCK_PER_RES_24H = int(os.environ.get("LOCK_MAX_UNLOCK_PER_RES_24H", "1"))
+LOCK_MAX_CODE_PER_RES_24H = int(os.environ.get("LOCK_MAX_CODE_PER_RES_24H", "1"))
+LOCK_MAX_ACTIONS_GLOBAL_1H = int(os.environ.get("LOCK_MAX_ACTIONS_GLOBAL_1H", "4"))
+APPROVE_MAX_PER_RES_24H = int(os.environ.get("APPROVE_MAX_PER_RES_24H", "2"))
+
+
+def lock_tools_on():
+    return os.environ.get("LOCK_TOOLS_ENABLED") == "1" and os.environ.get("KILL_SWITCH") != "1" and not enso_client.KILLED["on"]
+
+
+def alert(kind, rsv, detail, dry):
+    """Always log; push to Brooks via NOTIFY_WEBHOOK_URL (ntfy/Slack/Zapier). Never include codes or links."""
+    text = f"PHONE AGENT {'DRY-RUN ' if dry else ''}{kind}: {rsv.get('nickname')} res {str(rsv.get('code'))[-4:]} {detail}"
+    with LOCK, open(LOG, "a") as f:
+        f.write(json.dumps({"at": datetime.now(timezone.utc).isoformat(), "type": "ALERT", "kind": kind, "dry": dry,
+                            "reservation_id": rsv.get("id"), "text": text}) + "\n")
+    url = os.environ.get("NOTIFY_WEBHOOK_URL")
+    if url and not dry:
+        subprocess.run(["curl", "-s", "-m", "8", "-X", "POST", url, "-H", "Content-Type: application/json", "--data", json.dumps({"text": text})], capture_output=True)
+    return text
+
+
+def recent(kind, res_id=None, hours=24):
+    """Count logged actions (ALERT lines, real or dry) of this kind in the last N hours."""
+    n, cut = 0, datetime.now(timezone.utc) - timedelta(hours=hours)
+    try:
+        for line in open(LOG):
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            if r.get("type") == "ALERT" and r.get("kind") == kind and (res_id is None or r.get("reservation_id") == res_id) and datetime.fromisoformat(r["at"]) >= cut:
+                n += 1
+    except FileNotFoundError:
+        pass
+    return n
+
+
+def _need_strong(call_id):
+    rsv = (CALLS.get(call_id) or {}).get("reservation")
+    if not rsv:
+        return None, {"ok": False, "reason": "not_verified_in_this_call"}
+    if rsv["strength"] != "strong":
+        return None, {"ok": False, "reason": "needs_stronger_verification",
+                      "say": "For that I need the full name plus the confirmation code, or the full name and you calling from the phone number on the reservation. Ask for one, then look up again."}
+    if rsv.get("status") not in ("confirmed", "checked_in"):
+        return None, {"ok": False, "reason": "reservation_not_active"}
+    return rsv, None
+
+
+def _in_window(rsv, hours_before=WIFI_BEFORE_HOURS):
+    start, end = stay_window(rsv)
+    start = start + timedelta(hours=WIFI_BEFORE_HOURS - hours_before)
+    return start <= datetime.now(TZ) <= end
+
+
+def _find_link(rsv):
+    """Newest Boarding Pass link in the reservation's Guesty conversation. Returns (conversation_id, link) or (None, None). Never logged."""
+    f = q([{"field": "reservation._id", "operator": "$eq", "value": rsv["id"]}])
+    convs = guesty("GET", f"/v1/communication/conversations?limit=1&filters={f}").get("data", {}).get("conversations", [])
+    if not convs:
+        return None, None
+    cid = convs[0]["_id"]
+    d = guesty("GET", f"/v1/communication/conversations/{cid}/posts?limit=50").get("data", [])
+    posts = d.get("posts", []) if isinstance(d, dict) else d
+    link = None
+    for p in sorted(posts, key=lambda x: x.get("createdAt", "")):
+        m = ENSO_URL.findall(json.dumps(p))
+        if m:
+            link = m[-1]
+    return cid, link
+
+
+BROWSER_TIP = ("Ask them to copy the Boarding Pass link from the text, open a different browser (Chrome or Safari) or a private window, and paste it there. "
+               "An old session in the first browser can hide the check-in button.")
+
+
+def check_guest_link(call_id, args):
+    """Open the guest's own Boarding Pass the way the guest page does (plain read, no login) and report if check-in is available."""
+    rsv = (CALLS.get(call_id) or {}).get("reservation")   # any verified reservation is enough: this reads the guest's own pass
+    if not rsv:
+        return {"ok": False, "reason": "not_verified_in_this_call"}
+    cid, link = _find_link(rsv)
+    if not link:
+        return {"ok": False, "reason": "no_boarding_pass_link_in_thread", "say": "I can't find your link. I can text you a new one."}
+    st = enso_client.pass_state(enso_client.auth_from_link(link))
+    if not st.get("reachable"):
+        return {"ok": False, "reason": "pass_unreachable", "say": "I couldn't open your Boarding Pass from here. " + BROWSER_TIP, "tip": BROWSER_TIP}
+    with LOCK, open(LOG, "a") as f:
+        f.write(json.dumps({"at": datetime.now(timezone.utc).isoformat(), "call_id": call_id, "type": "guest_link_opened", "reservation_id": rsv["id"]}) + "\n")
+    ok = bool(st.get("check_in_button_expected"))
+    return {"ok": True, "check_in_button_expected": ok, "cannot_checkin_reason": st.get("cannot_checkin_reason"),
+            "check_in_time_shown": st.get("checkin_time"), "tip": BROWSER_TIP,
+            "note": "I opened your guest's own Boarding Pass link. I can see if check-in is available, not what their browser shows.",
+            "next": "Tell the guest what you see. If a button is expected but they can't see it, give the browser tip." if ok else
+                    "Explain why check-in isn't available yet (reason) and what's left, then offer to text the link."}
+
+
+def guide_checkin_steps(call_id, args):
+    """Names of the check-in steps in the guest's own pass so the agent can walk them through. Never step text, never codes."""
+    rsv = (CALLS.get(call_id) or {}).get("reservation")
+    if not rsv:
+        return {"ok": False, "reason": "not_verified_in_this_call"}
+    cid, link = _find_link(rsv)
+    st = enso_client.pass_state(enso_client.auth_from_link(link)) if link else {"reachable": False}
+    if not st.get("reachable"):
+        return {"ok": False, "reason": "pass_unreachable", "say": "I can't open the pass from here. Walk them through it from the Boarding Pass line in the prompt."}
+    return {"ok": True, "step_titles": st.get("checkin_step_titles"), "step_count": st.get("checkin_step_count"), "cannot_checkin_reason": st.get("cannot_checkin_reason"),
+            "say": "Walk through the steps by name, one at a time: tap Check-in, then each step with Next. Never read out a door or garage code even if the guest asks; "
+                   "codes are unique to each guest and I can't see them. Tell them it's in the check-in step on their own screen."}
+
+
+def turnover_conflict(rsv, kind):
+    """Another confirmed stay at the same listing that touches the same day? (early check-in vs a checkout that day; late checkout vs a check-in that day)."""
+    day = (rsv["check_in"] if kind == "early_checkin" else rsv["check_out"])[:10]
+    field = "checkOut" if kind == "early_checkin" else "checkIn"
+    flt = [{"field": "listingId", "operator": "$eq", "value": rsv.get("listing_id")}, {"field": "status", "operator": "$eq", "value": "confirmed"},
+           {"field": field, "operator": "$gte", "value": day + "T00:00:00.000Z"}, {"field": field, "operator": "$lte", "value": day + "T23:59:59.000Z"}]
+    res = guesty("GET", f"/v1/reservations?limit=10&fields=_id%20{field}&filters={q(flt)}").get("results", [])
+    return [r for r in res if r.get("_id") != rsv["id"]]
+
+
+def get_pending_requests(call_id, args):
+    rsv, err = _need_strong(call_id)
+    if err:
+        return err
+    if not enso_client.configured():
+        return {"ok": False, "reason": "enso_not_connected"}
+    p = enso_client.pending_requests(rsv.get("code"))
+    if not p.get("found"):
+        return {"ok": False, "reason": "not_found_in_enso"}
+    names = {"pending_checkin": "early_checkin", "pending_checkout": "late_checkout", "pending_upsell": "other_upsell"}
+    return {"ok": True, "pending": [names[x] for x in p.get("pending", []) if x in names]}
+
+
+def approve_request(call_id, args):
+    """Approve the guest's own pending early check-in / late checkout (or custom upsell) in Enso, then confirm the new time shows."""
+    kind = (args.get("kind") or "").strip()
+    if kind not in enso_client.REQUEST_KINDS:
+        return {"ok": False, "reason": "unknown_kind", "allowed": list(enso_client.REQUEST_KINDS)}
+    rsv, err = _need_strong(call_id)
+    if err:
+        return err
+    if not _in_window(rsv):
+        return {"ok": False, "reason": "outside_stay_window", "say": "I can only approve that during the stay window. I'll take a message."}
+    if not enso_client.configured():
+        return {"ok": False, "reason": "enso_not_connected", "say": "I can't reach that system right now. I'll take a message for Brooks."}
+    if recent("approve_request", rsv["id"]) >= APPROVE_MAX_PER_RES_24H:
+        return {"ok": False, "reason": "rate_limited", "say": "That's already been handled today. I'll get Brooks to look."}
+    p = enso_client.pending_requests(rsv.get("code"))
+    want = enso_client.REQUEST_KINDS[kind]
+    if not p.get("found") or want not in p.get("pending", []):
+        return {"ok": False, "reason": "nothing_pending_of_that_kind", "say": "I don't see a pending request for that. I can take a message."}
+    if kind in ("early_checkin", "late_checkout"):
+        conflict = turnover_conflict(rsv, kind)
+        if conflict:
+            alert("approve_request_conflict", rsv, f"{kind} blocked: same-day turnover", True)
+            return {"ok": False, "reason": "same_day_turnover", "say": "That day is a tight turnover, so I can't approve it myself. I'll get Brooks to decide and call you back."}
+    r = enso_client.approve_request(kind, p.get("ids") or {})
+    dry = bool(r.get("dry_run", True))
+    alert("approve_request", rsv, kind, dry)
+    out = {"ok": bool(r.get("ok")), "approved": (not dry) and bool(r.get("ok")), "dry_run": dry, "kind": kind}
+    if not dry:   # make sure the guest now sees the new time
+        cid, link = _find_link(rsv)
+        st = enso_client.pass_state(enso_client.auth_from_link(link)) if link else {}
+        out["check_in_time_shown"] = st.get("checkin_time"); out["check_out_time_shown"] = st.get("checkout_time")
+        out["say"] = "Approved. Their Boarding Pass should now show the new time; have them refresh it, in another browser if it still shows the old one."
+    else:
+        out["say"] = "Test mode: nothing was approved. Tell the guest it's noted and that Brooks will confirm."
+    return out
+
+
+def diagnose_door_code(call_id, args):
+    """Code not working: (1) pass complete? (2) is the guest's code programmed on the right lock (August)? Returns facts and a next step. Never a code."""
+    rsv, err = _need_strong(call_id)
+    if err:
+        return err
+    if not lock_tools_on():
+        return {"ok": False, "reason": "lock_tools_off", "say": "Let me get Brooks on the line.", "next": "transfer_to_brooks"}
+    if not _in_window(rsv, hours_before=0):
+        return {"ok": False, "reason": "outside_stay_window", "next": "transfer_to_brooks"}
+    st = (CALLS.get(call_id) or {})
+    bp = enso_client.boarding_pass_status(confirmation_code=rsv.get("code"), checkin_date=(rsv.get("check_in") or "")[:10]) if enso_client.configured() else {"found": False}
+    if bp.get("found") and not bp.get("verified"):
+        return {"ok": True, "boarding_pass_complete": False, "next": "finish_boarding_pass",
+                "say": "Their Boarding Pass isn't finished, so the code stays hidden. Walk them through the steps left, then re-check."}
+    first, _, last = (rsv.get("guest_name") or "").strip().partition(" ")
+    last = last or first
+    ck = august_client.check_for_reservation(rsv.get("listing_id"), rsv.get("nickname"), first, last.split()[-1] if last else "", datetime.now(TZ))
+    st["lock"] = {"checked": True, "lock_ids": [x.get("lock_id") for x in ck.get("locks", [])]}
+    code_ok = None
+    if enso_client.configured():
+        cid, link = _find_link(rsv)
+        if link:
+            ps = enso_client.pass_state(enso_client.auth_from_link(link), include_secret_probe=True)
+            code_ok = august_client.code_matches(rsv.get("listing_id"), rsv.get("nickname"), first, last.split()[-1] if last else "", ps.pop("door_code_value", None))
+    nxt = "troubleshoot_basics"
+    if ck.get("has_august_lock") is False:
+        nxt = "transfer_to_brooks"
+    elif ck.get("all_ok") and code_ok in (True, None):
+        nxt = "troubleshoot_then_offer_unlock"
+    elif code_ok is False or (ck.get("locks") and not ck.get("all_ok")):
+        nxt = "offer_new_code_or_unlock"
+    with LOCK, open(LOG, "a") as f:
+        f.write(json.dumps({"at": datetime.now(timezone.utc).isoformat(), "call_id": call_id, "type": "door_diagnosis", "reservation_id": rsv["id"],
+                            "pin_ok": ck.get("all_ok"), "code_matches": code_ok, "next": nxt}) + "\n")
+    st["diagnosed"] = True
+    if enso_client.configured():   # Enso ids needed later by the (guarded) write tools
+        ids = (enso_client.pending_requests(rsv.get("code")) or {}).get("ids") or {}
+        rsv["enso_booking_id"], rsv["enso_guest_id"] = ids.get("booking_id"), ids.get("guest_id")
+    return {"ok": True, "boarding_pass_complete": bp.get("verified") if bp.get("found") else None, "code_programmed_on_lock": ck.get("all_ok"),
+            "code_matches_boarding_pass": code_ok, "lock_info": ck.get("reason"), "next": nxt,
+            "say": "Never say any code. Basics first: wake the keypad, firm full-digit entry, try the other door if there are two. Then offer a new code by text or a remote unlock, then Brooks."}
+
+
+def _lock_guard(call_id, kind, args):
+    rsv, err = _need_strong(call_id)
+    if err:
+        return None, err
+    if not lock_tools_on():
+        return None, {"ok": False, "reason": "lock_tools_off", "next": "transfer_to_brooks"}
+    if not (CALLS.get(call_id) or {}).get("diagnosed"):
+        return None, {"ok": False, "reason": "run_diagnose_door_code_first"}
+    if not _in_window(rsv, hours_before=0):
+        return None, {"ok": False, "reason": "outside_stay_window", "next": "transfer_to_brooks"}
+    if kind == "unlock" and not args.get("caller_is_at_the_door"):
+        return None, {"ok": False, "reason": "confirm_caller_is_at_the_door", "say": "Ask: are you standing at the door right now?"}
+    if recent("lock_" + kind, rsv["id"]) >= (LOCK_MAX_UNLOCK_PER_RES_24H if kind == "unlock" else LOCK_MAX_CODE_PER_RES_24H):
+        return None, {"ok": False, "reason": "rate_limited_per_reservation", "next": "transfer_to_brooks"}
+    if recent("lock_unlock", None, 1) + recent("lock_code", None, 1) >= LOCK_MAX_ACTIONS_GLOBAL_1H:
+        return None, {"ok": False, "reason": "rate_limited_global", "next": "transfer_to_brooks"}
+    return rsv, None
+
+
+def remote_unlock(call_id, args):
+    rsv, err = _lock_guard(call_id, "unlock", args)
+    if err:
+        return err
+    ids = {"booking_id": rsv.get("enso_booking_id"), "guest_id": rsv.get("enso_guest_id"), "listing_id": rsv.get("listing_id")}
+    r = enso_client.device_action("unlock_door", ids) if enso_client.configured() else {"ok": False, "dry_run": True}
+    dry = bool(r.get("dry_run", True))
+    alert("lock_unlock", rsv, "remote unlock requested at the door", dry)
+    return {"ok": True, "dry_run": dry, "unlocked": (not dry) and bool(r.get("ok")),
+            "say": "Test mode: nothing was unlocked. Tell the guest Brooks is being alerted." if dry else "Unlocked. Ask them to push the door open now and say if it works. Brooks has been notified."}
+
+
+def send_backup_code(call_id, args):
+    """New temporary code for the guest's own lock, delivered by text to the phone on file only. Never spoken."""
+    rsv, err = _lock_guard(call_id, "code", args)
+    if err:
+        return err
+    if not rsv.get("phone"):
+        return {"ok": False, "reason": "no_phone_on_file", "next": "transfer_to_brooks"}
+    ids = {"booking_id": rsv.get("enso_booking_id"), "guest_id": rsv.get("enso_guest_id"), "listing_id": rsv.get("listing_id")}
+    r = enso_client.device_action("generate_temporary_codes", ids) if enso_client.configured() else {"ok": False, "dry_run": True}
+    dry = bool(r.get("dry_run", True))
+    alert("lock_code", rsv, "new temporary code requested", dry)
+    if not dry:
+        return {"ok": False, "reason": "delivery_not_wired", "next": "transfer_to_brooks"}   # read-back + SMS wiring waits for the supervised first run
+    return {"ok": True, "dry_run": True, "sent": False,
+            "say": "Test mode: no code was made or texted. Say Brooks is being alerted and offer the transfer."}
+
+
+def take_message(call_id, args, caller_number):
+    rec = {"at": datetime.now(timezone.utc).isoformat(), "call_id": call_id, "caller_number": caller_number,
+           "category": args.get("category", "general"), "urgency": args.get("urgency", "routine"),
+           "name": args.get("caller_name"), "callback": args.get("callback_number"), "property": args.get("property"),
+           "summary": args.get("summary")}
+    with LOCK, open(LOG, "a") as f:
+        f.write(json.dumps(rec) + "\n")
+    # Optional push to Brooks: set NOTIFY_WEBHOOK_URL (Slack/ntfy/Zapier). Never include codes.
+    url = os.environ.get("NOTIFY_WEBHOOK_URL")
+    if url:
+        subprocess.run(["curl", "-s", "-m", "8", "-X", "POST", url, "-H", "Content-Type: application/json", "--data", json.dumps({"text": f"Phone message ({rec['urgency']}, {rec['category']}): {rec['summary']} | {rec['name']} {rec['callback']} | {rec['property']}"})], capture_output=True)
+    return {"saved": True, "tell_caller": "Brooks or the team will get back to you."}
+
+
+ADV_TOOLS = {"check_guest_link": check_guest_link, "guide_checkin_steps": guide_checkin_steps, "get_pending_requests": get_pending_requests,
+             "approve_request": approve_request, "diagnose_door_code": diagnose_door_code, "remote_unlock": remote_unlock, "send_backup_code": send_backup_code}
+
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):  # keep stdout clean of PII
+        pass
+
+    def _send(self, code, obj):
+        b = json.dumps(obj).encode()
+        self.send_response(code); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+
+    def do_GET(self):
+        self._send(200, {"ok": True, "send_enabled": SEND_ENABLED})
+
+    def do_POST(self):
+        if self.path in ("/admin/kill", "/admin/status", "/admin/resume"):
+            adm = os.environ.get("ADMIN_SECRET", "")
+            if not adm or not hmac.compare_digest(self.headers.get("X-Admin-Secret", ""), adm):
+                return self._send(401, {"error": "unauthorized"})
+            if self.path == "/admin/kill":
+                enso_client.KILLED["on"] = True
+            elif self.path == "/admin/resume":
+                enso_client.KILLED["on"] = False
+            return self._send(200, {"killed": enso_client.KILLED["on"], "lock_tools_on": lock_tools_on(), "writes_allowed": enso_client.writes_allowed()})
+        if self.path != "/vapi":
+            return self._send(404, {})
+        if not SECRET or not hmac.compare_digest(self.headers.get("X-Vapi-Secret", ""), SECRET):
+            return self._send(401, {"error": "unauthorized"})
+        msg = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}").get("message", {})
+        call = msg.get("call", {}) or {}
+        call_id = call.get("id", "unknown")
+        caller = (call.get("customer") or {}).get("number", "")
+        t = msg.get("type")
+        if t == "tool-calls":
+            results = []
+            for tc in msg.get("toolCallList", []):
+                fn = tc.get("function") or {}; name = fn.get("name") or tc.get("name")
+                a = fn.get("arguments") or tc.get("arguments") or tc.get("parameters") or {}
+                if isinstance(a, str):
+                    a = json.loads(a or "{}")
+                try:
+                    if name == "lookup_reservation":
+                        out = lookup_reservation(call_id, a, caller)
+                    elif name == "send_boarding_pass_link":
+                        out = send_boarding_pass_link(call_id, a)
+                    elif name == "send_place_links":
+                        out = send_place_links(call_id, a)
+                    elif name in ADV_TOOLS:
+                        out = ADV_TOOLS[name](call_id, a)
+                    elif name == "get_wifi":
+                        out = get_wifi(call_id, a)
+                    elif name == "check_boarding_pass":
+                        out = check_boarding_pass(call_id, a)
+                    elif name == "take_message":
+                        out = take_message(call_id, a, caller)
+                    else:
+                        out = {"error": "unknown tool"}
+                    results.append({"toolCallId": tc["id"], "result": json.dumps(out)})
+                except Exception as e:     # always HTTP 200 with an error field
+                    results.append({"toolCallId": tc["id"], "error": f"tool failed ({type(e).__name__})"})
+            return self._send(200, {"results": results})
+        if t == "end-of-call-report":
+            rec = {"at": datetime.now(timezone.utc).isoformat(), "call_id": call_id, "type": "end-of-call-report",
+                   "ended_reason": msg.get("endedReason"), "summary": (msg.get("analysis") or {}).get("summary"),
+                   "success": (msg.get("analysis") or {}).get("successEvaluation")}
+            with LOCK, open(LOG, "a") as f:
+                f.write(json.dumps(rec) + "\n")
+            CALLS.pop(call_id, None)
+        return self._send(200, {})
+
+
+if __name__ == "__main__":
+    if not SECRET:
+        sys.exit("Set VAPI_WEBHOOK_SECRET")
+    ThreadingHTTPServer((os.environ.get("BIND", "127.0.0.1"), int(os.environ.get("PORT", "8787"))), H).serve_forever()

@@ -1,0 +1,335 @@
+#!/usr/bin/env python3
+"""Read-only Enso console data client for the Black Opal phone agent webhook.  *** NOT YET TESTED AGAINST LIVE ENSO ***
+
+Enso Connect has no public API. Its own console (console.ensoconnect.com) is a web app that talks to
+https://api.ensoconnect.com/prod using a Cognito login. This module does the same login and the same GET calls the
+console makes, read-only:
+  GET /guests?query=...           -> guest/booking rows (guest.booking_tags: "Verified", "Boarding Pass Opened", ...)
+  GET /guests/{id}/verification_report?booking_id=...
+  GET /listings/content?...       -> listing_content.policy.wifi_info.{ssid,password}
+Auth: Cognito user pool SRP login (pycognito) -> identity-pool temporary credentials -> SigV4-signed requests (execute-api)
+plus header X-Enso-User-Id = Cognito sub. (This is how the console's Amplify client is configured; verify on the first live run
+with:  python3 enso_client.py probe  -- it prints key names and found/not-found only, never values.)
+
+ADVANCED (Dec 3, v2): guest-side pass check (GET /keycard?auth=<token from the guest link>, no login), pending host requests, and
+WRITE actions (POST /actions: approve early check-in / late checkout / custom upsell, unlock_door, generate_temporary_codes).
+Every write goes through _write(), which does nothing unless ALLOW_WRITES=1 and the kill switch is off; otherwise it returns a dry-run
+description of the exact request. The /actions body shape is taken from the console's own code and is UNCONFIRMED until a first
+supervised live run.
+
+Secrets: ENSO_USER and ENSO_PASSWORD come ONLY from environment variables (host secret store). Never written to files or logs.
+The pool/client/identity-pool ids below are the console's public front-end config, not secrets.
+Provider switch: ENSO_PROVIDER=stub + ENSO_STUB_FILE=<json> is for local tests with fake data only.
+"""
+import json, os, re, sys, time, urllib.parse, urllib.request, urllib.error, threading
+
+API = "https://api.ensoconnect.com/prod"
+REGION = "us-east-1"
+USER_POOL_ID = "us-east-1_NuF3TfELe"
+APP_CLIENT_ID = "5vufgcg4dl9l1lmkvgu8ds5pbm"
+IDENTITY_POOL_ID = "us-east-1:d11e672d-486b-4109-9636-bc43b86959e4"
+
+_lock = threading.Lock()
+_sess = {"id_token": None, "refresh": None, "sub": None, "creds": None, "creds_exp": 0, "tok_exp": 0}
+
+
+class EnsoError(Exception):
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+def configured():
+    if os.environ.get("ENSO_PROVIDER") == "stub":
+        return True
+    return bool(os.environ.get("ENSO_USER") and os.environ.get("ENSO_PASSWORD"))
+
+
+# ---------- auth ----------
+def _login():
+    from pycognito import Cognito
+    u = Cognito(USER_POOL_ID, APP_CLIENT_ID, username=os.environ["ENSO_USER"], user_pool_region=REGION)
+    try:
+        if _sess["refresh"]:
+            u.refresh_token = _sess["refresh"]
+            u.id_token = _sess["id_token"]
+            u.access_token = None
+            u.renew_access_token()
+        else:
+            raise KeyError
+    except Exception:
+        try:
+            u.authenticate(password=os.environ["ENSO_PASSWORD"])
+        except Exception as e:
+            name = type(e).__name__
+            if "MFA" in name or "Challenge" in name:
+                raise EnsoError("mfa_required")
+            raise EnsoError("login_failed")
+    _sess.update(id_token=u.id_token, refresh=u.refresh_token or _sess["refresh"], sub=_jwt_sub(u.id_token),
+                 tok_exp=time.time() + 50 * 60, creds=None)
+
+
+def _jwt_sub(tok):
+    import base64
+    p = tok.split(".")[1]
+    p += "=" * (-len(p) % 4)
+    return json.loads(base64.urlsafe_b64decode(p))["sub"]
+
+
+def _credentials():
+    import boto3
+    if time.time() > _sess["tok_exp"] or not _sess["id_token"]:
+        _login()
+    if _sess["creds"] and time.time() < _sess["creds_exp"] - 120:
+        return _sess["creds"]
+    ci = boto3.client("cognito-identity", region_name=REGION)
+    logins = {f"cognito-idp.{REGION}.amazonaws.com/{USER_POOL_ID}": _sess["id_token"]}
+    iid = ci.get_id(IdentityPoolId=IDENTITY_POOL_ID, Logins=logins)["IdentityId"]
+    c = ci.get_credentials_for_identity(IdentityId=iid, Logins=logins)["Credentials"]
+    _sess["creds"] = c
+    _sess["creds_exp"] = c["Expiration"].timestamp()
+    return c
+
+
+KILLED = {"on": False}      # flipped instantly by server /admin/kill
+
+
+def writes_allowed():
+    return os.environ.get("ALLOW_WRITES") == "1" and os.environ.get("KILL_SWITCH") != "1" and not KILLED["on"]
+
+
+def _post(path, body):
+    from botocore.auth import SigV4Auth
+    from botocore.awsrequest import AWSRequest
+    from botocore.credentials import Credentials
+    with _lock:
+        c = _credentials()
+        url = API + path
+        data = json.dumps(body).encode()
+        req = AWSRequest(method="POST", url=url, data=data, headers={"X-Enso-User-Id": _sess["sub"], "Content-Type": "application/json"})
+        SigV4Auth(Credentials(c["AccessKeyId"], c["SecretKey"], c["SessionToken"]), "execute-api", REGION).add_auth(req)
+        r = urllib.request.Request(url, data=data, headers=dict(req.headers.items()), method="POST")
+    try:
+        with urllib.request.urlopen(r, timeout=25) as resp:
+            return json.loads(resp.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        raise EnsoError(f"http_{e.code}")
+
+
+def _write(path, body, describe):
+    """The only write path. Dry run unless ALLOW_WRITES=1 (and not killed)."""
+    if not writes_allowed():
+        return {"dry_run": True, "would": describe, "path": path, "body_keys": sorted(body.keys())}
+    return {"dry_run": False, "response_keys": sorted((_post(path, body) or {}).keys()), "did": describe}
+
+
+def _get(path, params=None):
+    from botocore.auth import SigV4Auth
+    from botocore.awsrequest import AWSRequest
+    from botocore.credentials import Credentials
+    with _lock:
+        c = _credentials()
+        url = API + path + (("?" + urllib.parse.urlencode(params)) if params else "")
+        req = AWSRequest(method="GET", url=url, headers={"X-Enso-User-Id": _sess["sub"], "Accept": "application/json"})
+        SigV4Auth(Credentials(c["AccessKeyId"], c["SecretKey"], c["SessionToken"]), "execute-api", REGION).add_auth(req)
+        r = urllib.request.Request(url, headers=dict(req.headers.items()), method="GET")
+    try:
+        with urllib.request.urlopen(r, timeout=20) as resp:
+            return json.loads(resp.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        raise EnsoError(f"http_{e.code}")
+
+
+# ---------- helpers ----------
+def _walk(o):
+    if isinstance(o, dict):
+        for k, v in o.items():
+            yield k, v
+            yield from _walk(v)
+    elif isinstance(o, list):
+        for v in o:
+            yield from _walk(v)
+
+
+def _rows(resp):
+    for key in ("guests", "data", "results", "items", "hits"):
+        v = resp.get(key) if isinstance(resp, dict) else None
+        if isinstance(v, list):
+            return v
+        if isinstance(v, dict):
+            for vv in v.values():
+                if isinstance(vv, list):
+                    return vv
+    return resp if isinstance(resp, list) else []
+
+
+def _stub():
+    return json.load(open(os.environ["ENSO_STUB_FILE"]))
+
+
+# ---------- public functions ----------
+def boarding_pass_status(confirmation_code=None, guest_name=None, checkin_date=None):
+    """Returns {'found': bool, 'verified': bool, 'opened': bool, 'checked_in': bool, 'deposit': 'paid'|'collected'|'none',
+    'missing': [..]}. Never returns links, ids, or personal data."""
+    if os.environ.get("ENSO_PROVIDER") == "stub":
+        d = _stub().get("bookings", {}).get((confirmation_code or "").upper())
+        return {"found": False} if not d else {"found": True, **d}
+    q = confirmation_code or guest_name
+    if not q:
+        return {"found": False, "reason": "need_code_or_name"}
+    rows = _rows(_get("/guests", {"query": q}))
+    best = None
+    for r in rows:
+        blob = json.dumps(r)
+        if confirmation_code and confirmation_code.upper() not in blob.upper():
+            continue
+        if checkin_date and checkin_date not in blob:
+            continue
+        best = r
+        break
+    if not best:
+        return {"found": False}
+    tags = []
+    for k, v in _walk(best):
+        if k in ("booking_tags", "tags") and isinstance(v, list):
+            tags += [t for t in v if isinstance(t, str)]
+    tl = {t.lower() for t in tags}
+    out = {"found": True, "verified": "verified" in tl,
+           "opened": "boarding pass opened" in tl, "checked_in": "checked-in through boarding pass" in tl,
+           "deposit": "paid" if "deposit paid" in tl else "collected" if "deposit collected" in tl else "none",
+           "manual_override": bool(tl & {"manual verification", "automatic verification", "revoked"}),
+           "missing": []}
+    if not out["verified"]:
+        # the verification report lists which steps are done; shape unverified -> read defensively (step name + done flag only)
+        gid = next((v for k, v in _walk(best) if k in ("guest_id", "id") and isinstance(v, str)), None)
+        bid = next((v for k, v in _walk(best) if k in ("booking_id",) and isinstance(v, str)), None)
+        if gid and bid:
+            try:
+                rep = _get(f"/guests/{urllib.parse.quote(gid)}/verification_report", {"booking_id": bid})
+                for k, v in _walk(rep):
+                    if isinstance(v, (bool, str)) and re.search(r"agreement|id|identity|payment|deposit|waiver|selfie|passport", k, re.I):
+                        done = v is True or (isinstance(v, str) and v.lower() in ("verified", "complete", "completed", "passed", "approved", "paid", "signed"))
+                        if not done:
+                            out["missing"].append(k)
+            except EnsoError:
+                pass
+    return out
+
+
+def wifi_for_listing(guesty_listing_id=None, nickname=None):
+    """Returns {'found': bool, 'ssid': str, 'password': str}. The caller must keep values out of logs."""
+    if os.environ.get("ENSO_PROVIDER") == "stub":
+        d = _stub().get("wifi", {}).get(nickname or guesty_listing_id)
+        return {"found": bool(d and d.get("ssid")), **(d or {})}
+    for page in _rows(_get("/listings/content", {"query": nickname or guesty_listing_id})):
+        blob = json.dumps(page)
+        if guesty_listing_id and guesty_listing_id not in blob and nickname and nickname.lower() not in blob.lower():
+            continue
+        for k, v in _walk(page):
+            if k == "wifi_info" and isinstance(v, dict) and v.get("ssid"):
+                return {"found": True, "ssid": v.get("ssid"), "password": v.get("password") or ""}
+    return {"found": False}
+
+
+def probe():
+    """First-live-run helper: prints SHAPE only (key names, counts, found/not-found). No values."""
+    print("configured:", configured())
+    r = _get("/guests", {"limit": 3})
+    rows = _rows(r)
+    print("guests rows:", len(rows), "top keys:", sorted(r.keys()) if isinstance(r, dict) else type(r).__name__)
+    if rows:
+        print("row key paths:", sorted({k for k, _ in _walk(rows[0])})[:80])
+    tagset = {t for row in rows for k, v in _walk(row) if k in ("booking_tags", "tags") and isinstance(v, list) for t in v if isinstance(t, str)}
+    print("tag vocabulary seen:", sorted(tagset))
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "probe":
+        probe()
+
+
+# ======================= ADVANCED (Dec 3) =======================
+REQUEST_KINDS = {"early_checkin": "pending_checkin", "late_checkout": "pending_checkout", "other_upsell": "pending_upsell"}
+
+
+def auth_from_link(url):
+    m = re.search(r"[?&]auth=([A-Za-z0-9._~%\-]+)", url or "")
+    return urllib.parse.unquote(m.group(1)) if m else None
+
+
+def pass_state(auth_token, include_secret_probe=False):
+    """What the guest sees on the Boarding Pass, read the way the guest page does (plain GET, no Enso login).
+    Returns structure only: can the check-in button show, why not, step titles, check-in time. Door/gate codes are never returned
+    (set include_secret_probe=True to also get door_code_value for an in-memory compare; the caller must never log or speak it).
+    NOTE: this is what the guest app does on load, so it can set the 'Boarding Pass Opened' tag (Brooks accepted that)."""
+    if os.environ.get("ENSO_PROVIDER") == "stub":
+        return dict(_stub().get("pass", {}).get(auth_token or "", {"reachable": False}))
+    try:
+        url = f"{API}/keycard?" + urllib.parse.urlencode({"auth": auth_token})
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "BlackOpalPhoneAgent/1.0"}), timeout=20) as r:
+            d = json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        return {"reachable": False, "http": e.code}
+    except Exception:
+        return {"reachable": False}
+    reason, steps, titles, ctime, cotime, codes = None, 0, [], None, None, []
+    for k, v in _walk(d):
+        if k == "cannot_checkin_reason" and v:
+            reason = str(v)
+        if k in ("checkin", "check_in_steps") and isinstance(v, list):
+            steps = max(steps, len(v))
+            titles += [re.sub(r"\d{4,}", "#", str(x.get("title") or x.get("link_label") or x.get("name") or ""))[:60] for x in v if isinstance(x, dict)]
+        if k in ("checkin_time", "check_in_time", "checkin_raw", "arrival_time") and v and ctime is None:
+            ctime = str(v)
+        if k in ("checkout_time", "check_out_time", "checkout_raw") and v and cotime is None:
+            cotime = str(v)
+        if k in ("smart_lock_code", "door_code", "code") and isinstance(v, (str, int)) and re.fullmatch(r"\d{3,10}", str(v)):
+            codes.append(str(v))
+    out = {"reachable": True, "check_in_button_expected": steps > 0 and not reason, "cannot_checkin_reason": reason, "checkin_step_count": steps,
+           "checkin_step_titles": [t for t in titles if t][:12], "checkin_time": ctime, "checkout_time": cotime, "door_code_present": bool(codes)}
+    if include_secret_probe:
+        out["door_code_value"] = codes[0] if codes else None
+    return out
+
+
+def pending_requests(confirmation_code):
+    """Pending host-approval requests on a booking (early check-in, late checkout, custom upsell) from the console's guest row."""
+    if os.environ.get("ENSO_PROVIDER") == "stub":
+        return dict(_stub().get("pending", {}).get((confirmation_code or "").upper(), {"found": False}))
+    rows = _rows(_get("/guests", {"query": confirmation_code}))
+    for r in rows:
+        if confirmation_code.upper() not in json.dumps(r).upper():
+            continue
+        acts = set()
+        for k, v in _walk(r):
+            if k in ("booking_actions", "actions") and isinstance(v, (list, dict)):
+                blob = json.dumps(v)
+                for a in REQUEST_KINDS.values():
+                    if a in blob:
+                        acts.add(a)
+        ids = {k: next((v for kk, v in _walk(r) if kk == k and isinstance(v, str)), None) for k in ("guest_id", "booking_id", "listing_id")}
+        return {"found": True, "pending": sorted(acts), "ids": ids}
+    return {"found": False}
+
+
+def approve_request(kind, ids):
+    """Approve a pending host request. kind in REQUEST_KINDS. DRY RUN unless ALLOW_WRITES=1."""
+    act = REQUEST_KINDS[kind]
+    body = {"action": act, "booking_id": ids.get("booking_id"), "guest_id": ids.get("guest_id"), "listing_id": ids.get("listing_id")}
+    if not all(body.values()):
+        return {"ok": False, "reason": "missing_enso_ids"}
+    if os.environ.get("ENSO_PROVIDER") == "stub":
+        return {"ok": True, "dry_run": not writes_allowed(), "would": f"approve {kind}", "stub": True}
+    return {"ok": True, **_write("/actions", body, f"approve {kind}")}
+
+
+def device_action(kind, ids, device_id=None):
+    """kind: unlock_door | generate_temporary_codes | lock_door. DRY RUN unless ALLOW_WRITES=1."""
+    if kind not in ("unlock_door", "lock_door", "generate_temporary_codes"):
+        return {"ok": False, "reason": "unsupported"}
+    body = {"action": kind, "booking_id": ids.get("booking_id"), "guest_id": ids.get("guest_id"), "listing_id": ids.get("listing_id")}
+    if device_id:
+        body["device_id"] = device_id
+    if os.environ.get("ENSO_PROVIDER") == "stub":
+        return {"ok": True, "dry_run": not writes_allowed(), "would": kind, "stub": True}
+    return {"ok": True, **_write("/actions", body, kind)}
