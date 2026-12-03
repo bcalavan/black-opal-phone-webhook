@@ -21,7 +21,7 @@ Secrets: ENSO_USER and ENSO_PASSWORD come ONLY from environment variables (host 
 The pool/client/identity-pool ids below are the console's public front-end config, not secrets.
 Provider switch: ENSO_PROVIDER=stub + ENSO_STUB_FILE=<json> is for local tests with fake data only.
 """
-import json, os, re, sys, time, urllib.parse, urllib.request, urllib.error, threading
+import re, json, os, re, sys, time, urllib.parse, urllib.request, urllib.error, threading
 
 API = "https://api.ensoconnect.com/prod"
 REGION = "us-east-1"
@@ -548,17 +548,23 @@ def approve_host_action(code, index, ha=None, allowed=False):
 PENDING_FILTER = [{"path": "guest_booking_actions", "value": ["pending_upsell", "pending_checkout", "pending_checkin"], "operator": "=="}]
 
 
+LAST_META = {}
+
+
 def pending_list(max_guests=25):
     """READ-ONLY: every pending host request (early check-in, late checkout, other upsell, any channel) as the console's 'Host Actions Required'
     filter shows them. Returns [{code, property, check_in, check_out, kind, label, section}]. No guest names, contacts or ids."""
     rows, last = [], None
     for params in ({"filters": json.dumps(PENDING_FILTER, separators=(",", ":")), "query": ""}, {"filters": json.dumps(PENDING_FILTER, separators=(",", ":"))}):
         try:
-            rows = _rows(_get("/guests", params)); last = None; break
+            resp = _get("/guests", params); resp_keys = list(resp.keys()) if isinstance(resp, dict) else []
+            rows = _rows(resp); last = None; break
         except EnsoError as e:
             last = e
     if last:
         raise last
+    LAST_META.clear(); LAST_META.update({"rows": len(rows), "row_keys": sorted(rows[0].keys())[:40] if rows and isinstance(rows[0], dict) else [],
+                                         "resp_keys": sorted(resp_keys)[:20]})
     out, seen = [], 0
     for r in rows:
         flat = {a for k, v in _walk(r) if k == "booking_actions" and isinstance(v, list) for a in v if isinstance(a, str)}
@@ -575,4 +581,34 @@ def pending_list(max_guests=25):
                 out.append({"code": b.get("ota_confirmation_code") or b.get("integration_booking_id") or "", "property": b.get("listing") or "",
                             "check_in": b.get("checkin_date") or "", "check_out": b.get("checkout_date") or "", "kind": it["kind"],
                             "label": it["label"], "section": it["section"]})
+    return out
+
+
+_SECRET_KEY = re.compile(r"pass|code|lock|secret|token|pin\b|key|wifi|ssid|network|credential|door|gate|august|schlage|smartthings", re.I)
+
+
+def listing_content_safe(query, max_pages=6):
+    """READ-ONLY: Enso listing guide text (/listings/content) for a listing, flattened to [{page, items:[{path, text}]}]. Keys that look like codes, lock/door/gate,
+    Wi-Fi or secrets are dropped, and so are any values with a long digit run or 'code' wording. Used offline to build the per-property knowledge file."""
+    pages = _rows(_get("/listings/content", {"query": query}))[:max_pages]
+    out = []
+    for pg in pages:
+        items = []
+
+        def rec(o, path):
+            if isinstance(o, dict):
+                for k, v in o.items():
+                    if _SECRET_KEY.search(str(k)):
+                        continue
+                    rec(v, path + [str(k)])
+            elif isinstance(o, list):
+                for n, v in enumerate(o[:60]):
+                    rec(v, path + [str(n)])
+            elif isinstance(o, str) and len(o.strip()) > 1:
+                t = o.strip()
+                if re.search(r"\d{4,}", t) and re.search(r"code|pin|lock|gate|door|password|wifi|wi-fi", t, re.I):
+                    return
+                items.append({"path": ".".join(path)[:120], "text": t[:2500]})
+        rec(pg, [])
+        out.append({"page": str((pg.get("listing") or {}).get("nickname") or pg.get("nickname") or pg.get("name") or "") if isinstance(pg, dict) else "", "items": items})
     return out

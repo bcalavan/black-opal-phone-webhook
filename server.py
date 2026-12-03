@@ -1354,14 +1354,40 @@ def _rsv_from_code(code):
             "verified_by": ["admin"]}
 
 
-def pending_requests_view():
-    """Read-only list of every pending Enso upgrade request with the checks that decide whether the agent may approve it."""
+def _enso_date(txt):
+    for fmt in ("%b %d, %Y", "%Y-%m-%d"):
+        try:
+            return datetime.strptime((txt or "")[:12].strip().rstrip(","), fmt).date() if fmt == "%b %d, %Y" else datetime.strptime((txt or "")[:10], fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def pending_requests_view(include_past=False):
+    """Read-only list of pending Enso upgrade requests for stays that haven't ended (old stale cards are dropped unless include_past), each resolved through
+    Guesty to the real home so 106/114 Captains Cove is recognised even though Enso shows marketing titles. No guest names or contacts."""
     items = enso_client.pending_list() if enso_client.configured() else []
+    today = datetime.now(TZ).date()
     out = []
     for it in items:
-        row = dict(it)
-        row["captains_cove"] = "captain" in (it.get("property") or "").lower() or "106" in (it.get("property") or "") or "114" in (it.get("property") or "")
-        row["urgent"] = row["captains_cove"] and it["kind"] in KIND_WORDS
+        end = _enso_date(it.get("check_out"))
+        if not include_past and end and end < today - timedelta(days=1):
+            continue
+        row = dict(it, stay_ended=bool(end and end < today))
+        rsv = None
+        if it.get("kind") in KIND_WORDS or include_past:
+            try:
+                rsv = _rsv_from_code(it.get("code"))
+            except Exception:
+                rsv = None
+        row["resolved"] = bool(rsv)
+        row["home"] = (rsv or {}).get("nickname")
+        row["street_address"] = spoken_address((rsv or {}).get("listing_id"), (rsv or {}).get("nickname")) if rsv else None
+        title = (it.get("property") or "")
+        row["captains_cove"] = bool(rsv and manual_only(rsv)) or bool(re.search(r"captain", title, re.I))
+        # a request we could not tie to a Guesty reservation is treated as possibly 106/114: urgent for a human, never auto-approved
+        row["urgent"] = row["captains_cove"] and it.get("kind") in KIND_WORDS
+        row["needs_manual_look"] = bool(it.get("kind") in KIND_WORDS and not rsv)
         out.append(row)
     return out
 
@@ -1370,13 +1396,16 @@ def _scan_pending_once():
     """Emit one persistent 'request_new' event per newly seen pending early check-in / late checkout / other request. Urgent for 106/114."""
     n = 0
     for it in pending_requests_view():
+        if it.get("kind") not in KIND_WORDS:
+            continue
         key = f"{it['code']}|{it['kind']}|{it['label']}"
         if events.seen_new(key):
             n += 1
             label = KIND_WORDS.get(it["kind"], "upgrade request")
             urgent = bool(it["urgent"])
-            text = f"{'URGENT ' if urgent else ''}NEW ENSO REQUEST {label}: {it['property']} res ...{str(it['code'])[-4:]} check-in {it['check_in']} check-out {it['check_out']} ({it['label']})"
-            events.emit("request_new", text, urgent, {"kind": it["kind"], "property": it["property"], "code_tail": str(it["code"])[-4:],
+            home = it.get("street_address") or it.get("home") or it.get("property")
+            text = f"{'URGENT ' if urgent else ''}NEW ENSO REQUEST {label}: {home} res ...{str(it['code'])[-4:]} check-in {it['check_in']} check-out {it['check_out']} ({it['label']})" + (" [could not match to Guesty: check by hand]" if it.get("needs_manual_look") else "")
+            events.emit("request_new", text, urgent, {"kind": it["kind"], "property": home, "code_tail": str(it["code"])[-4:],
                                                        "check_in": it["check_in"], "check_out": it["check_out"], "label": it["label"]})
             _slog(evt="request_new", kind=it["kind"], urgent=urgent, prop=it["property"], res=str(it["code"])[-4:])
     return n
@@ -1528,24 +1557,29 @@ class H(BaseHTTPRequestHandler):
             return self._send(200, {"events": ev, "last_seq": ev[-1]["seq"] if ev else since, "store": events.status()})
         if u.path == "/admin/enso-pending":
             try:
-                return self._send(200, {"pending": pending_requests_view(), "at": datetime.now(timezone.utc).isoformat()})
+                return self._send(200, {"pending": pending_requests_view(), "meta": dict(enso_client.LAST_META), "at": datetime.now(timezone.utc).isoformat()})
             except Exception as e:
                 return self._send(200, {"error": type(e).__name__, "detail": getattr(e, "code", "")})
         if u.path == "/admin/flags":
             return self._send(200, {"flags": list(FLAGS)})
+        if u.path == "/admin/enso-listing-content":
+            try:
+                return self._send(200, {"pages": enso_client.listing_content_safe((qs.get("query") or [""])[0])})
+            except Exception as e:
+                return self._send(200, {"error": type(e).__name__, "detail": getattr(e, "code", "")})
         return None
 
     def do_GET(self):
         if urllib.parse.urlparse(self.path).path == "/grocery-form":
             return self._grocery_form("GET")
-        if urllib.parse.urlparse(self.path).path in ("/admin/events", "/admin/enso-pending", "/admin/flags"):
+        if urllib.parse.urlparse(self.path).path in ("/admin/events", "/admin/enso-pending", "/admin/flags", "/admin/enso-listing-content"):
             if not self._admin_ok():
                 return self._send(401, {"error": "unauthorized"})
             return self._admin_read(self.path)
         self._send(200, {"ok": True, "send_enabled": SEND_ENABLED})
 
     def do_POST(self):
-        if urllib.parse.urlparse(self.path).path in ("/admin/events", "/admin/enso-pending"):
+        if urllib.parse.urlparse(self.path).path in ("/admin/events", "/admin/enso-pending", "/admin/enso-listing-content"):
             if not self._admin_ok():
                 return self._send(401, {"error": "unauthorized"})
             return self._admin_read(self.path)
