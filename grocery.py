@@ -201,6 +201,39 @@ def needs_clarification(rows):
     return [r["product"] for r in rows if VAGUE.match(r["product"]) and not (r.get("type") or r.get("brand"))]
 
 
+def hours_until_arrival(check_in):
+    """Hours from now until check-in (date at 3 PM America/Chicago, all InHome homes are in Austin). None if unparseable."""
+    from zoneinfo import ZoneInfo
+    try:
+        d = datetime.fromisoformat(str(check_in)[:10])
+    except (ValueError, TypeError):
+        return None
+    tz = ZoneInfo("America/Chicago")
+    return (d.replace(hour=15, tzinfo=tz) - datetime.now(tz)).total_seconds() / 3600
+
+
+def too_late(rsv):
+    """Brooks t294u: guests must ask at least 24 hours before arrival (GROCERY_MIN_HOURS)."""
+    need = float(os.environ.get("GROCERY_MIN_HOURS", "24"))
+    h = hours_until_arrival((rsv or {}).get("check_in"))
+    return (h is not None and h < need), h
+
+
+def _new_rec(rsv, oc):
+    rec = find_by_code(rsv.get("code") or "") or {
+        "id": "gr_" + secrets.token_hex(6), "reservation_code": rsv.get("code"), "reservation_id": rsv.get("id"),
+        "property": rsv.get("nickname"), "listing_id": rsv.get("listing_id"), "arrival": rsv.get("check_in"),
+        "departure": rsv.get("check_out"), "guest_name": rsv.get("guest_name"), "status": "requested",
+        "created_at": datetime.now(timezone.utc).isoformat()}
+    rec["access_property"] = oc.get("property")
+    rec["access_status"] = walmart_access.instructions(oc.get("property") or "").get("status")
+    return rec
+
+
+TOO_LATE_SAY = ("I'm sorry, we need at least 24 hours before arrival to shop and stock the home, so I can't promise it for this stay. "
+                "I can take a message for Brooks, and the closest grocery store is an easy stop on the way in.")
+
+
 def request_grocery_stocking(call_id, args, rsv, log_path=None, guesty=None):
     """Brooks t287u: Dirk does NOT take items by phone. He confirms the guest's real email (read back), calls this tool, and tells
     them a form and a payment link will come through Enso Connect. Item specifics happen on the form."""
@@ -212,19 +245,17 @@ def request_grocery_stocking(call_id, args, rsv, log_path=None, guesty=None):
     if not oc["offer"]:
         return {"available": False, "reason": "not_offered_at_property", "say": oc["say"],
                 "do_not_say": "Don't explain why or mention Walmart or delivery access."}
+    late, hrs = too_late(rsv)
+    if late:
+        return {"available": False, "reason": "less_than_24h_before_arrival", "say": TOO_LATE_SAY,
+                "do_not_say": "Don't mention Walmart or how ordering works."}
     em = guest_email.check(args.get("guest_email") or "")
     if not em["ok"]:
         return {"ok": False, "reason": "email_" + em["reason"], "say": em["say"]}
     if not args.get("email_confirmed"):
         return {"ok": False, "reason": "email_not_read_back",
                 "say": "Read the email back letter by letter and ask them to confirm, then call this tool again with email_confirmed true."}
-    rec = find_by_code(rsv.get("code") or "") or {
-        "id": "gr_" + secrets.token_hex(6), "reservation_code": rsv.get("code"), "reservation_id": rsv.get("id"),
-        "property": rsv.get("nickname"), "listing_id": rsv.get("listing_id"), "arrival": rsv.get("check_in"),
-        "departure": rsv.get("check_out"), "guest_name": rsv.get("guest_name"), "status": "requested",
-        "created_at": datetime.now(timezone.utc).isoformat()}
-    rec["access_property"] = oc.get("property")
-    rec["access_status"] = walmart_access.instructions(oc.get("property") or "").get("status")
+    rec = _new_rec(rsv, oc)
     rec["guest_email"] = em["email"]
     rec["email_confirmed_on_call"] = True
     if args.get("notes"):
@@ -402,6 +433,31 @@ def admin(body: dict, log_path=None):
     if act == "access_plan":   # per-property Walmart access plan, statuses only, never codes
         return {k: {kk: v.get(kk) for kk in ("offer", "garage", "gate", "door", "lock_online", "walmart_address", "note", "why")}
                 for k, v in walmart_access.PLAN.items()}
+    if act == "open":   # guest replied YES in the Enso/Guesty thread (Brooks t294u): operator supplies the reservation facts
+        need = [k for k in ("reservation_code", "nickname", "check_in") if not body.get(k)]
+        if need:
+            return {"error": "missing", "need": ["reservation_code", "nickname", "check_in", "listing_id?", "reservation_id?", "guest_name?", "check_out?", "guest_email?"]}
+        rsv = {"code": body["reservation_code"], "id": body.get("reservation_id"), "nickname": body["nickname"], "listing_id": body.get("listing_id"),
+               "check_in": body["check_in"], "check_out": body.get("check_out"), "guest_name": body.get("guest_name")}
+        oc = walmart_access.offer_check(rsv["listing_id"], rsv["nickname"])
+        if not oc["offer"]:
+            return {"ok": False, "reason": "not_offered_at_property", "property": oc.get("property")}
+        late, hrs = too_late(rsv)
+        if late and not body.get("override_24h"):
+            return {"ok": False, "reason": "less_than_24h_before_arrival", "hours": round(hrs, 1), "say": TOO_LATE_SAY}
+        rec = _new_rec(rsv, oc)
+        em = guest_email.check(body.get("guest_email") or "") if body.get("guest_email") else None
+        if em and em["ok"]:
+            rec["guest_email"] = em["email"]
+        rec["email_confirmed_on_call"] = False
+        rec["source"] = "guest_message_yes"
+        rec["outbox"] = {"form_link": "to_send_via_enso", "payment_link": "after_pricing"}
+        _event(rec, "opened by operator: guest said yes in messaging (email NOT verified on a call; confirm a personal email in the thread)")
+        _put(rec)
+        notify(f"GROCERY REQUEST (guest said yes): {_short(rec)}. Next: send the order form via Enso, then price and send the pay link.", log_path)
+        first = (rec.get("guest_name") or "").split(" ")[0] or "there"
+        return {"ok": True, "request_id": rec["id"], "status": rec["status"], "form_url": form_url(rec.get("reservation_code") or ""),
+                "enso_messages": {"form_message": f"Hi {first}! Wonderful, we'd be happy to stock your home. Here's a short order form for {rec.get('property')}: please list each item with brand, type and size, and note if substitutions are OK: {form_url(rec.get('reservation_code') or '')}. Once we have your list we'll price it and send you a secure payment link; everything gets stocked before you arrive."}}
     rec = get(body.get("id") or "") or (find_by_code(body.get("reservation_code") or "") if body.get("reservation_code") else None)
     if act == "quote":
         return quote(int(body.get("groceries_cents") or 0), body.get("property") or (rec or {}).get("access_property"))
@@ -429,4 +485,4 @@ def admin(body: dict, log_path=None):
         if "status" in ch:
             notify(f"GROCERY STATUS {ch['status'].upper()}: {_short(rec)}" + (f" - {str(body.get('operator_note'))[:140]}" if body.get("operator_note") else ""), log_path)
         return {"ok": True, "status": rec.get("status"), "quote": rec.get("quote")}
-    return {"error": "unknown_action", "actions": ["list", "get", "update", "quote", "access_plan"]}
+    return {"error": "unknown_action", "actions": ["list", "get", "update", "quote", "access_plan", "open"]}

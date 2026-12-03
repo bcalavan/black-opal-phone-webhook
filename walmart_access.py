@@ -1,6 +1,8 @@
 """Walmart+ InHome access plan per property (Brooks t285u, Dec 3 2026). NO CODE VALUES LIVE IN THIS FILE.
 
 Rules:
+ * Walmart InHome (Brooks t294u): ONLY the Austin homes (Comal, MLK 108/109/202/combo, Enfield) get the grocery offer. Horseshoe Bay (106, 114),
+   Colorado (10 Glassier, 113, 305) and San Luis are declined; an unknown property is declined too (default deny).
  * San Luis condo: grocery stocking is NOT offered (condo management office controls access; a fob is needed for the secured entrance doors). Dirk declines and suggests local stores.
  * Garage-entry homes (2312 Enfield, 10 Glassier, and any home whose boarding pass says entry is through the garage): myQ linked to
    Walmart InHome (one-time geofenced garage access). If an opener isn't myQ, Walmart's keypad entry with the garage keypad code is
@@ -24,31 +26,31 @@ import august_client
 PLAN = {
     "San Luis Galveston": {"offer": False, "decline_store": "Kroger, 5730 Seawall Blvd, Galveston (409) 741-8580",
                            "why": "Condo management office controls access; a fob is needed for the secured entrance doors, so Walmart can't get in."},
-    "106 Captains Cove": {"offer": True, "garage": None, "gate": "boarding_pass", "door": "august_walmart",
+    "106 Captains Cove": {"offer": False, "inhome": False, "decline_store": "Bayside Fresh Market, 9710 Ranch to Market Rd 2147, Horseshoe Bay (830) 598-6300", "why": "Walmart InHome is not available here (Brooks t294u: Austin homes only).", "garage": None, "gate": "boarding_pass", "door": "august_walmart",
                           "locks": ["106 Captains cove", "106 Captains Cove Back Door"], "lock_online": True,
                           "note": "Main lock battery critical (10%); back door 28%."},
-    "114 Captains Cove": {"offer": True, "garage": "myq_planned", "gate": "boarding_pass", "door": "schlage_walmart",
+    "114 Captains Cove": {"offer": False, "inhome": False, "decline_store": "Bayside Fresh Market, 9710 Ranch to Market Rd 2147, Horseshoe Bay (830) 598-6300", "why": "Walmart InHome is not available here (Brooks t294u: Austin homes only).", "garage": "myq_planned", "gate": "boarding_pass", "door": "schlage_walmart",
                           "locks": [], "lock_online": True,
                           "note": "No August lock: Schlage '114 Front Door' (online). Brooks OK'd a 'Walmart' Schlage code (t290u); created by Brooks in the Schlage Home app. myQ-code opener planned."},
-    "Comal": {"offer": True, "garage": None, "gate": "boarding_pass", "door": "august_walmart",
+    "Comal": {"offer": True, "inhome": True, "garage": None, "gate": "boarding_pass", "door": "august_walmart",
               "locks": ["Front House"], "lock_online": True, "walmart_address": "1194 Comal St, Austin, TX",
               "note": "Brooks t286u: real address is 1194 Comal St (Guesty/Enso/OTAs show 1193, a typo; listings not changed). "
                       "Brooks t291u: Walmart uses the FRONT HOUSE door, so only the 'Front House' August lock gets the Walmart code (not the back house)."},
-    "Enfield": {"offer": True, "garage": "myq_or_keypad", "gate": None, "door": "august_walmart", "locks": ["2312 Enfield"],
+    "Enfield": {"offer": True, "inhome": True, "garage": "myq_or_keypad", "gate": None, "door": "august_walmart", "locks": ["2312 Enfield"],
                 "lock_online": True, "note": "Garage keypad left of the garage door, then the door from garage to living room."},
-    "10 Glassier": {"offer": True, "garage": "myq_or_keypad", "gate": None, "door": "boarding_pass_offline_verify",
+    "10 Glassier": {"offer": False, "inhome": False, "decline_store": "Whole Foods Market, 340 Reed Street, Basalt (970) 927-1500", "why": "Walmart InHome is not available here (Brooks t294u: Austin homes only).", "garage": "myq_or_keypad", "gate": None, "door": "boarding_pass_offline_verify",
                     "locks": ["10 glassier ln"], "lock_online": False, "note": "August lock offline since Jun 2025 (bridge)."},
-    "MLK 108": {"offer": True, "garage": None, "gate": "boarding_pass_hoa", "door": "august_walmart", "locks": ["Mlk 108  back door "],
+    "MLK 108": {"offer": True, "inhome": True, "garage": None, "gate": "boarding_pass_hoa", "door": "august_walmart", "locks": ["Mlk 108  back door "],
                 "lock_online": True, "note": "HOA gate on the walk to the back patio (boarding pass)."},
-    "MLK 109": {"offer": True, "garage": None, "gate": "boarding_pass_hoa", "door": "august_walmart", "locks": ["Mlk  109"],
+    "MLK 109": {"offer": True, "inhome": True, "garage": None, "gate": "boarding_pass_hoa", "door": "august_walmart", "locks": ["Mlk  109"],
                 "lock_online": True, "note": "HOA gate on the walk to the unit (boarding pass)."},
-    "MLK 108 & 109": {"offer": True, "garage": None, "gate": "boarding_pass_hoa", "door": "august_walmart",
+    "MLK 108 & 109": {"offer": True, "inhome": True, "garage": None, "gate": "boarding_pass_hoa", "door": "august_walmart",
                       "locks": ["Mlk 108  back door ", "Mlk  109"], "lock_online": True, "note": "Combo: deliver to one unit's kitchen."},
-    "MLK 202": {"offer": True, "garage": None, "gate": "check", "door": "august_walmart", "locks": ["MLK202"], "lock_online": True,
+    "MLK 202": {"offer": True, "inhome": True, "garage": None, "gate": "check", "door": "august_walmart", "locks": ["MLK202"], "lock_online": True,
                 "note": "Courtyard door beside the Leona St gate; confirm whether a gate code is needed. Battery low."},
-    "113 Village Point": {"offer": True, "garage": None, "gate": None, "door": "enso_static", "locks": ["113  Village Point"],
+    "113 Village Point": {"offer": False, "inhome": False, "decline_store": "City Market, 400 N Park Ave, Breckenridge (970) 453-0818", "why": "Walmart InHome is not available here (Brooks t294u: Austin homes only).", "garage": None, "gate": None, "door": "enso_static", "locks": ["113  Village Point"],
                           "lock_online": False, "note": "Static code in Enso; August lock offline since Nov 2024."},
-    "305 Village Point": {"offer": True, "garage": None, "gate": None, "door": "enso_static", "locks": [], "lock_online": None,
+    "305 Village Point": {"offer": False, "inhome": False, "decline_store": "City Market, 400 N Park Ave, Breckenridge (970) 453-0818", "why": "Walmart InHome is not available here (Brooks t294u: Austin homes only).", "garage": None, "gate": None, "door": "enso_static", "locks": [], "lock_online": None,
                           "note": "Static code in Enso; lock not in August."},
 }
 
@@ -60,12 +62,19 @@ def property_for(listing_id, nickname):
 def offer_check(listing_id, nickname):
     prop = property_for(listing_id, nickname)
     p = PLAN.get(prop or "")
-    if p and not p["offer"]:
+    if p and p.get("offer"):
+        return {"offer": True, "property": prop, "known": True}
+    if prop == "San Luis Galveston":
         return {"offer": False, "property": prop,
                 "say": "I'm so sorry, we can't offer grocery stocking at the San Luis. The condo management office controls access, "
                        "and a fob is needed to get through the secured entrance doors. The closest grocery store is "
                        + p["decline_store"] + ", and there's plenty nearby to grab what you like when you arrive."}
-    return {"offer": True, "property": prop, "known": bool(p)}
+    if p:
+        return {"offer": False, "property": prop,
+                "say": "I'm sorry, we don't offer grocery stocking at that home. The closest grocery store is "
+                       + p["decline_store"] + ", and there's plenty nearby to grab what you like when you arrive."}
+    return {"offer": False, "property": prop, "known": False,
+            "say": "I'm sorry, I can't set up grocery stocking for that home. I'd be glad to take a message for Brooks."}
 
 
 # ---------- boarding-pass extraction (in memory only; never logged) ----------
