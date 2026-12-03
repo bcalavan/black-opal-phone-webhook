@@ -2036,6 +2036,27 @@ class H(BaseHTTPRequestHandler):
                 return self._send(401, {"error": "unauthorized"})
             threading.Thread(target=lambda: (pack_refresh() if enso_client.configured() else None), daemon=True).start()
             return self._send(200, {"started": True})
+        if self.path == "/admin/time-sync-probe":    # supervised sync test: set plannedArrival/plannedDeparture on ONE allow-listed test reservation, read it back
+            if not self._admin_ok():
+                return self._send(401, {"error": "unauthorized"})
+            n = int(self.headers.get("Content-Length", 0) or 0)
+            body = json.loads(self.rfile.read(n) or b"{}") if 0 < n <= 4096 else {}
+            code = (body.get("code") or "").strip()
+            allowed = [c.strip().upper() for c in os.environ.get("TIME_TEST_CODES", "HA-OkFT36z").split(",") if c.strip()]
+            rsv = _rsv_from_code(code)
+            if not rsv or code.upper() not in allowed:
+                return self._send(200, {"ok": False, "reason": "not_an_allowed_test_reservation"})
+            field, tm = body.get("field"), body.get("time")
+            fields = "plannedArrival%20plannedDeparture%20checkIn%20checkOut%20listing.defaultCheckInTime%20listing.defaultCheckOutTime"
+            before = (_g_rows(f"/v1/reservations/{rsv['id']}?fields={fields}") or [{}])[0]
+            out = {"ok": True, "before": before}
+            if field in ("plannedArrival", "plannedDeparture") and re.match(r"^\d{2}:\d{2}$", tm or ""):
+                try:
+                    out["put"] = {"status": "sent", "resp_keys": sorted((guesty("PUT", f"/v1/reservations/{rsv['id']}", {field: tm}) or {}).keys())[:10]}
+                except Exception as ex:
+                    out["put"] = {"status": "error", "err": type(ex).__name__, "detail": str(ex)[:200]}
+                out["after"] = (_g_rows(f"/v1/reservations/{rsv['id']}?fields={fields}") or [{}])[0]
+            return self._send(200, out)
         if self.path == "/admin/enso-approve":       # approve one pending early check-in / late checkout with the SAME checks as the phone tool (no window rule)
             if not self._admin_ok():
                 return self._send(401, {"error": "unauthorized"})
