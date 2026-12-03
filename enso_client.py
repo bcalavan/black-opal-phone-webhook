@@ -639,7 +639,7 @@ def listing_content_safe(query, max_pages=6):
     return out
 
 
-_TIME_KEY = re.compile(r"time|date|arriv|depart|check_?in|check_?out|status|sync|source|channel|integration_type|updated|modified|created|edited|override|custom", re.I)
+_TIME_KEY = re.compile(r"time|date|start|end|seam|enso_edited|arriv|depart|check_?in|check_?out|status|sync|source|channel|integration_type|updated|modified|created|edited|override|custom", re.I)
 _LOCKISH = re.compile(r"lock|device|august|access|door|pass|code|key|pin", re.I)
 
 
@@ -666,7 +666,7 @@ def booking_view(code):
                 rec(v, path + [str(n)])
         else:
             p = ".".join(path)
-            if _LOCKISH.search(p) and not re.search(r"status|time|date|enabled|sync|active|type|state", path[-1], re.I):
+            if _LOCKISH.search(p) and not re.search(r"status|time|date|enabled|sync|active|type|state|start|end|seam|edited", path[-1], re.I):
                 lockish.append({"path": p[:100], "type": type(o).__name__})
             elif _TIME_KEY.search(p) and len(p) < 100 and isinstance(o, (str, int, float, bool)) and not re.search(r"pass|code|key|pin|secret|token", p, re.I):
                 vals[p] = o if not isinstance(o, str) else o[:60]
