@@ -30,6 +30,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import enso_client
 import feed_store
 import august_client
+import grocery
 TZ = ZoneInfo(os.environ.get('PROPERTY_TZ', 'America/Chicago'))   # all active listings are in Texas
 WIFI_BEFORE_HOURS = 48
 ENSO_URL = re.compile(r"https://guest\.ensoconnect\.com/\?auth=[A-Za-z0-9._~%\-]+")
@@ -878,7 +879,24 @@ class H(BaseHTTPRequestHandler):
                                 "links": sum(r["link"] for r in out), "wifi": sum(r["wifi"] for r in out)}) + "\n")
         return self._send(200, {"ok": True, "mode": mode, "results": out})
 
+    def _html(self, code, page):
+        b = page.encode()
+        self.send_response(code); self.send_header("Content-Type", "text/html; charset=utf-8"); self.send_header("Content-Length", str(len(b)))
+        self.send_header("Cache-Control", "no-store"); self.send_header("X-Robots-Tag", "noindex"); self.send_header("Referrer-Policy", "no-referrer")
+        self.end_headers(); self.wfile.write(b)
+
+    def _grocery_form(self, method):
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        n = int(self.headers.get("Content-Length", 0) or 0) if method == "POST" else 0
+        if n > 64 * 1024:
+            return self._html(413, "<h1>Too large</h1>")
+        raw = self.rfile.read(n) if n > 0 else b""
+        code, page = grocery.handle_form(method, (qs.get("r") or [""])[0], (qs.get("t") or [""])[0], raw, LOG)
+        return self._html(code, page)
+
     def do_GET(self):
+        if urllib.parse.urlparse(self.path).path == "/grocery-form":
+            return self._grocery_form("GET")
         self._send(200, {"ok": True, "send_enabled": SEND_ENABLED})
 
     def do_POST(self):
@@ -891,6 +909,24 @@ class H(BaseHTTPRequestHandler):
             elif self.path == "/admin/resume":
                 enso_client.KILLED["on"] = False
             return self._send(200, {"killed": enso_client.KILLED["on"], "lock_tools_on": lock_tools_on(), "writes_allowed": enso_client.writes_allowed(), "feed": feed_store.status()})
+        if urllib.parse.urlparse(self.path).path == "/grocery-form":
+            return self._grocery_form("POST")
+        if self.path == "/stripe-webhook":
+            n = int(self.headers.get("Content-Length", 0) or 0)
+            if n <= 0 or n > 256 * 1024:
+                return self._send(400, {"error": "bad_size"})
+            code, out = grocery.handle_stripe(self.rfile.read(n), self.headers.get("Stripe-Signature", ""), LOG)
+            return self._send(code, out)
+        if self.path == "/admin/grocery":
+            adm = os.environ.get("ADMIN_SECRET", "")
+            if not adm or not hmac.compare_digest(self.headers.get("X-Admin-Secret", ""), adm):
+                return self._send(401, {"error": "unauthorized"})
+            n = int(self.headers.get("Content-Length", 0) or 0)
+            try:
+                body = json.loads(self.rfile.read(n) or b"{}") if 0 < n <= 64 * 1024 else {}
+            except ValueError:
+                return self._send(400, {"error": "bad_json"})
+            return self._send(200, grocery.admin(body, LOG))
         if self.path == "/enso-feed":
             return self._enso_feed()
         if self.path == "/admin/enrich-feed":
@@ -926,6 +962,8 @@ class H(BaseHTTPRequestHandler):
                         out = check_boarding_pass(call_id, a)
                     elif name == "take_message":
                         out = take_message(call_id, a, caller)
+                    elif name == "request_grocery_stocking":
+                        out = grocery.request_grocery_stocking(call_id, a, (CALLS.get(call_id) or {}).get("reservation"), LOG)
                     else:
                         out = {"error": "unknown tool"}
                     results.append({"toolCallId": tc["id"], "result": json.dumps(out)})

@@ -25,5 +25,9 @@ services:
       - {key: FEED_STORE_TOKEN, sync: false}
       - {key: FEED_ENC_KEY, sync: false}
       - {key: LISTING_MAP_JSON, sync: false}   # Guesty listing id -> property name; kept out of the public repo
+      - {key: GROCERY_FLOW_ENABLED, value: "0"}   # guest grocery stocking (grocery.py); 1 = on
+      - {key: PUBLIC_BASE_URL, sync: false}       # e.g. https://<service>.onrender.com, used for the guest form link
+      - {key: GROCERY_FORM_SECRET, sync: false}   # HMAC key for per-reservation form tokens (falls back to ADMIN_SECRET)
+      - {key: STRIPE_WEBHOOK_SECRET, sync: false} # whsec_... from the Stripe webhook endpoint for /stripe-webhook
       # SEND_ENABLED is deliberately NOT set: boarding-pass texts stay a dry run.
       # AUGUST_PROVIDER / AUGUST_PASSWORD / AUGUST_INSTALL_ID are added later only if Brooks approves live August checks.
