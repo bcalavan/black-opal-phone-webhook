@@ -2049,6 +2049,11 @@ class H(BaseHTTPRequestHandler):
             code = (body.get("code") or "").strip()
             allowed = [c.strip().upper() for c in os.environ.get("TIME_TEST_CODES", "HA-OkFT36z").split(",") if c.strip()]
             rsv = _rsv_from_code(code)
+            if not rsv and body.get("id"):
+                rows0 = _g_rows(f"/v1/reservations/{urllib.parse.quote(str(body['id']))}?fields={RES_FIELDS_Q}")
+                if rows0 and (rows0[0].get("confirmationCode") or "").upper() in allowed:
+                    code = rows0[0]["confirmationCode"]
+                    rsv = {"id": rows0[0]["_id"], "code": code}
             if not rsv or code.upper() not in allowed:
                 dbg = {}
                 try:
