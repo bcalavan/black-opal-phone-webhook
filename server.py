@@ -2045,7 +2045,13 @@ class H(BaseHTTPRequestHandler):
             allowed = [c.strip().upper() for c in os.environ.get("TIME_TEST_CODES", "HA-OkFT36z").split(",") if c.strip()]
             rsv = _rsv_from_code(code)
             if not rsv or code.upper() not in allowed:
-                return self._send(200, {"ok": False, "reason": "not_an_allowed_test_reservation"})
+                dbg = {}
+                try:
+                    rows = _g_rows(f"/v1/reservations?limit=5&fields={RES_FIELDS_Q}&filters={q([{'field': 'confirmationCode', 'operator': '$contains', 'value': code}])}")
+                    dbg = {"rows": len(rows), "codes": [r.get("confirmationCode") for r in rows], "found": bool(rsv), "allowed": code.upper() in allowed}
+                except Exception as ex:
+                    dbg = {"err": type(ex).__name__}
+                return self._send(200, {"ok": False, "reason": "not_an_allowed_test_reservation", "debug": dbg})
             field, tm = body.get("field"), body.get("time")
             fields = "plannedArrival%20plannedDeparture%20checkIn%20checkOut%20listing.defaultCheckInTime%20listing.defaultCheckOutTime"
             before = (_g_rows(f"/v1/reservations/{rsv['id']}?fields={fields}") or [{}])[0]

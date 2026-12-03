@@ -668,7 +668,7 @@ def booking_view(code):
             p = ".".join(path)
             if _LOCKISH.search(p) and not re.search(r"status|time|date|enabled|sync|active|type|state|start|end|seam|edited", path[-1], re.I):
                 lockish.append({"path": p[:100], "type": type(o).__name__})
-            elif _TIME_KEY.search(p) and len(p) < 100 and isinstance(o, (str, int, float, bool)) and not re.search(r"pass|code|key|pin|secret|token", p, re.I):
+            elif _TIME_KEY.search(p) and len(p) < 100 and isinstance(o, (str, int, float, bool)) and not re.search(r"pass|code|key|pin|secret|token", path[-1], re.I):
                 vals[p] = o if not isinstance(o, str) else o[:60]
     rec(b, [])
     return {"found": True, "values": vals, "lock_related_paths": lockish[:40], "top_keys": sorted(b.keys())[:60]}
