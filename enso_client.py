@@ -626,6 +626,9 @@ def listing_content_safe(query, max_pages=6):
             elif isinstance(o, list):
                 for n, v in enumerate(o[:60]):
                     rec(v, path + [str(n)])
+            elif isinstance(o, (int, float)) and not isinstance(o, bool):
+                if path and re.search(r"price|amount|cost|cents|fee|hours|duration|rate|percent|quantity", path[-1], re.I):
+                    items.append({"path": ".".join(path)[:120], "text": str(o)})
             elif isinstance(o, str) and len(o.strip()) > 1:
                 t = o.strip()
                 if re.search(r"\d{4,}", t) and re.search(r"code|pin|lock|gate|door|password|wifi|wi-fi", t, re.I):
