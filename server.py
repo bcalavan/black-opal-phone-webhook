@@ -912,7 +912,7 @@ def take_message(call_id, args, caller_number):
     url = os.environ.get("NOTIFY_WEBHOOK_URL")
     if url:
         subprocess.run(["curl", "-s", "-m", "8", "-X", "POST", url, "-H", "Content-Type: application/json", "--data", json.dumps({"text": f"Phone message ({rec['urgency']}, {rec['category']}): {rec['summary']} | {rec['name']} {rec['callback']} | {rec['property']}"})], capture_output=True)
-    return {"saved": True, "tell_caller": "Brooks or the team will get back to you."}
+    return {"saved": True, "tell_caller": "A live guest experience representative will get back to you."}
 
 
 # ===================== CHECK-IN HELP (Dec 3): read-only walk-through + early check-in approval (flagged) =====================
@@ -1276,6 +1276,7 @@ def request_early_checkin_approval(call_id, args):
 
 # ======================= PROPERTY KNOWLEDGE, POOL HEAT, STRIPE UPSELL LINKS (Dec 3, 2026) =======================
 import property_pack as PP
+import dallas_memory
 
 PACK_KEY = "bo_pack_v1"
 
@@ -1363,6 +1364,10 @@ def property_info(call_id, args):
         out["has_pool"], out["has_hot_tub"] = h.get("has_pool"), h.get("has_hot_tub")
         if not h.get("has_pool") and not h.get("has_hot_tub"):
             out["say"] = "This home has no pool or hot tub. Say so plainly; don't suggest one."
+    if out.get("documented") is False and dallas_memory.enabled():
+        mem = dallas_memory.search(f"{key} {topic}")
+        if mem:
+            out["dallas_memory"] = mem; out["documented"] = True
     out["rules"] = ("Answer from `facts` in plain words, a few sentences, and say 'from the photos' for items marked from photos. Never read a code, password or Wi-Fi detail. "
                     "If `documented` is false, say you don't have that detail and offer to take a message; do not guess.")
     return out
@@ -1787,7 +1792,12 @@ def pre_transfer_transcript(transcript):
 
 
 def persist_learning(rec):
-    """Best-effort encrypted Upstash write so the record survives a free-plan restart. Never throws."""
+    """Best-effort encrypted Upstash write so the record survives a free-plan restart. Never throws.
+    Also writes a short redacted call note to Dallas Mem0 when DALLAS_MEM0_KEY is set (off otherwise)."""
+    try:
+        threading.Thread(target=dallas_memory.call_note, args=(dict(rec),), daemon=True).start()
+    except Exception:
+        pass
     if not feed_store.external_ready():
         return False
     try:

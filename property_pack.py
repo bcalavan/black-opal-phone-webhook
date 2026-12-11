@@ -32,7 +32,7 @@ TOPICS = {
     "beds": r"\b(beds?|bedrooms?|king|queen|twin|full[- ]size|bunks?|trundle|sofa ?bed|murphy|mattress|futon|sleeps?|sleeping|crib|pack ?n ?play|cot)\b",
     "bathrooms": r"\b(bath(room)?s?|shower|tub|bathtub|toilet|vanity|ensuite|en suite|soaking)\b",
     "tv": r"\b(tvs?|television|smart tv|streaming|netflix|roku|cable|sound system|stereo|speakers?|soundbar|projector|game console|playstation|xbox|arcade|poker|darts|foosball|pool table|ping ?pong|table tennis|air hockey|board games?|game room)\b",
-    "kitchen": r"\b(kitchen|stove|oven|fridge|refrigerator|freezer|dishwasher|microwave|coffee|espresso|keurig|kettle|toaster|blender|cookware|dishes|silverware|pots|pans|ice maker|cooking|pantry|wine)\b",
+    "kitchen": r"\b(kitchen|disposal|garbage disposal|stove|oven|fridge|refrigerator|freezer|dishwasher|microwave|coffee|espresso|keurig|kettle|toaster|blender|cookware|dishes|silverware|pots|pans|ice maker|cooking|pantry|wine)\b",
     "parking": r"\b(park(ing)?|garage|driveway|carport|ev charger|street|spaces?|gate)\b",
     "pool": r"\b(pool|hot tub|spa|jacuzzi|swim|infinity|plunge|heated|heat(ing)?)\b",
     "laundry": r"\b(washer|dryer|laundry|iron|ironing|detergent)\b",
@@ -47,6 +47,7 @@ TOPICS = {
     "accessibility": r"\b(stairs?|steps?|elevator|accessible|wheelchair|step-free|ground floor|first floor|floor)\b",
     "fees": r"\b(fees?|deposit|waiver|price|cost|\$\d+|tax|cleaning fee|extra guest)\b",
     "upsells": r"\b(upsell|upgrade|early check-?in|late check-?out|pool heat|tip|grocery|chef)\b",
+    "troubleshoot": r"\b(not working|broken|won'?t|isn'?t|doesn'?t|stopped|no hot water|hot water|no power|power (is )?out|outage|breaker|tripped|gfci|outlet|disposal|jammed|no signal|input|source|frozen|error|reset|troubleshoot\w*|not cooling|not heating|wifi (is )?down|internet (is )?down|router|modem)\b",
 }
 TOPIC_RX = {k: re.compile(v, re.I) for k, v in TOPICS.items()}
 SYNONYMS = {
@@ -68,6 +69,7 @@ SYNONYMS = {
     "accessibility": ["stairs", "elevator", "accessible", "wheelchair", "ground floor"],
     "fees": ["fee", "fees", "deposit", "cost", "price"],
     "upsells": ["upgrade", "upgrades", "upsell", "early check-in price", "late checkout price", "pool heat price"],
+    "troubleshoot": ["not working", "broken", "won't", "isn't", "doesn't", "stopped working", "hot water", "no power", "power went out", "power is out", "outage", "breaker", "outlet", "disposal", "jammed", "no signal", "input", "wifi is down", "wifi down", "internet down", "internet is down", "router", "not cooling", "not heating", "troubleshoot", "error code", "reset"],
     "amenities": ["amenities", "what's included", "what is included", "what do you provide", "what's provided", "everything", "features"],
 }
 SECRET_LINE = re.compile(r"(door|gate|lock|keypad|lockbox|garage|alarm|wifi|wi-fi|network|router|password|passcode|pin|access)\b.{0,40}\b(code|password|passcode|pin|combination)\b|\b(code|password|passcode|pin|combination)\b.{0,25}(is|:)\s*[A-Za-z0-9#*-]{3,}|\b\d{4,8}#?\b.{0,20}\b(code|pin)\b|\b(code|pin)\b.{0,20}\b\d{4,8}#?\b|ssid|wifi password|wi-fi password", re.I)
@@ -337,9 +339,26 @@ def load_static():
         return {"homes": {}}
 
 
+TROUBLE_FILE = os.path.join(HERE, "troubleshooting.json")
+
+
+def _merge_troubleshooting(homes):
+    """Add the guest-safe troubleshooting chunks (troubleshooting.json, Dec 11 2026) to every home, whatever the pack source (file, Redis or refresh)."""
+    try:
+        tj = json.load(open(TROUBLE_FILE, encoding="utf8"))
+    except (OSError, ValueError):
+        return homes
+    for k, h in homes.items():
+        extra = [dict(c, s="Troubleshooting guide (manufacturer manuals)") for c in tj.get("_all", []) + (tj.get("homes") or {}).get(k, [])]
+        have = {c["x"] for c in h.get("chunks", [])}
+        h["chunks"] = [c for c in h.get("chunks", []) if not c.get("s", "").startswith("Troubleshooting guide")] + [c for c in extra if not SECRET_LINE.search(c["x"])]
+    return homes
+
+
 def set_pack(pack, source):
+    homes = _merge_troubleshooting(pack["homes"])
     with _LOCK:
-        PACK["homes"] = pack["homes"]; PACK["built_at"] = pack.get("built_at"); PACK["source"] = source
+        PACK["homes"] = homes; PACK["built_at"] = pack.get("built_at"); PACK["source"] = source
 
 
 def load_file():
