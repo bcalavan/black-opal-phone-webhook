@@ -19,7 +19,7 @@ def enabled():
 
 def _post(endpoint, body):
     req = urllib.request.Request(f"{BASE}/{endpoint}", data=json.dumps(body).encode(),
-                                 headers={"Content-Type": "application/json", "X-Mem0-Key": os.environ["DALLAS_MEM0_KEY"].strip()})
+                                 headers={"Content-Type": "application/json", "User-Agent": "curl/8.5.0", "X-Mem0-Key": os.environ["DALLAS_MEM0_KEY"].strip()})
     with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
         return json.loads(r.read() or b"{}")
 
