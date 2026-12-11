@@ -2068,6 +2068,18 @@ class H(BaseHTTPRequestHandler):
                 return self._send(200, enso_client.booking_view((qs.get("code") or [""])[0]))
             except Exception as ex:
                 return self._send(200, {"error": type(ex).__name__, "detail": getattr(ex, "code", "")})
+        if u.path == "/admin/dallas":
+            # Dallas Mem0 status, read-back search (?q=) and one test call-note write (?test=1). Admin only; never returns the key.
+            if not dallas_memory.enabled():
+                return self._send(200, {"enabled": False})
+            q = (qs.get("q") or ["phone agent"])[0]
+            out = {"enabled": True, "agent_id": dallas_memory.AGENT}
+            if (qs.get("test") or [""])[0] == "1":
+                stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+                out["test_note_written"] = dallas_memory.call_note({"call_id": "test-" + stamp.replace(" ", "-").replace(":", ""), "started_at": stamp,
+                    "property": "test", "ended_reason": "test", "summary": "Phone agent Dallas test call note, Dec 11 2026. Safe to ignore."})
+            out["search"] = dallas_memory.search(q, 6)
+            return self._send(200, out)
         if u.path == "/admin/pack-status":
             return self._send(200, {"status": {**PP.STATUS, "built_at": PP.PACK.get("built_at"), "source": PP.PACK.get("source")}, "coverage": PP.coverage()})
         if u.path == "/admin/pack-query":

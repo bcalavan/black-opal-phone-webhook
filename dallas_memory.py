@@ -53,7 +53,7 @@ def add(text, request_id=None):
     t = clean(text)
     if not t:
         return False
-    body = {"agent_id": AGENT, "source": "phone-agent", "text": t,
+    body = {"agent_id": AGENT, "source": "grokbot", "text": t,
             "request_id": request_id or "pa-" + hashlib.sha256(t.encode()).hexdigest()[:20]}
     try:
         _post("mem0-add", body)
