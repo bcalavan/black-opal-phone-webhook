@@ -32,7 +32,7 @@ TOPICS = {
     "beds": r"\b(beds?|bedrooms?|king|queen|twin|full[- ]size|bunks?|trundle|sofa ?bed|murphy|mattress|futon|sleeps?|sleeping|crib|pack ?n ?play|cot)\b",
     "bathrooms": r"\b(bath(room)?s?|shower|tub|bathtub|toilet|vanity|ensuite|en suite|soaking)\b",
     "tv": r"\b(tvs?|television|smart tv|streaming|netflix|roku|cable|sound system|stereo|speakers?|soundbar|projector|game console|playstation|xbox|arcade|poker|darts|foosball|pool table|ping ?pong|table tennis|air hockey|board games?|game room)\b",
-    "kitchen": r"\b(kitchen|disposal|garbage disposal|stove|oven|fridge|refrigerator|freezer|dishwasher|microwave|coffee|espresso|keurig|kettle|toaster|blender|cookware|dishes|silverware|pots|pans|ice maker|cooking|pantry|wine)\b",
+    "kitchen": r"\b(kitchen|fridge|refrigerator|freezer|ice ?maker|disposal|garbage disposal|stove|oven|fridge|refrigerator|freezer|dishwasher|microwave|coffee|espresso|keurig|kettle|toaster|blender|cookware|dishes|silverware|pots|pans|ice maker|cooking|pantry|wine)\b",
     "parking": r"\b(park(ing)?|garage|driveway|carport|ev charger|street|spaces?|gate)\b",
     "pool": r"\b(pool|hot tub|spa|jacuzzi|swim|infinity|plunge|heated|heat(ing)?)\b",
     "laundry": r"\b(washer|dryer|laundry|iron|ironing|detergent)\b",
@@ -397,6 +397,8 @@ def _score(chunk, topics, words):
     s = sum(3 for t in topics if t in chunk["t"])
     low = chunk["x"].lower()
     s += min(4, sum(len(TOPIC_RX[t].findall(low)) for t in topics if t in TOPIC_RX)) * 0.5
+    if chunk["s"].startswith("Troubleshooting guide") and "troubleshoot" in topics:
+        s += 6
     if "sleeping section" in chunk["s"] and "beds" in topics:
         s += 6
     s += sum(1 for w in words if w in low)
