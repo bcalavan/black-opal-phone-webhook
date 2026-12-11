@@ -2098,14 +2098,14 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         if urllib.parse.urlparse(self.path).path == "/grocery-form":
             return self._grocery_form("GET")
-        if urllib.parse.urlparse(self.path).path in ("/admin/events", "/admin/enso-pending", "/admin/flags", "/admin/enso-listing-content", "/admin/pack-status", "/admin/pack-query", "/admin/enso-booking"):
+        if urllib.parse.urlparse(self.path).path in ("/admin/events", "/admin/enso-pending", "/admin/flags", "/admin/enso-listing-content", "/admin/pack-status", "/admin/pack-query", "/admin/enso-booking", "/admin/dallas"):
             if not self._admin_ok():
                 return self._send(401, {"error": "unauthorized"})
             return self._admin_read(self.path)
         self._send(200, {"ok": True, "send_enabled": SEND_ENABLED})
 
     def do_POST(self):
-        if urllib.parse.urlparse(self.path).path in ("/admin/events", "/admin/enso-pending", "/admin/enso-listing-content", "/admin/pack-status", "/admin/pack-query", "/admin/enso-booking"):
+        if urllib.parse.urlparse(self.path).path in ("/admin/events", "/admin/enso-pending", "/admin/enso-listing-content", "/admin/pack-status", "/admin/pack-query", "/admin/enso-booking", "/admin/dallas"):
             if not self._admin_ok():
                 return self._send(401, {"error": "unauthorized"})
             return self._admin_read(self.path)
