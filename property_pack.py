@@ -407,18 +407,38 @@ def _score(chunk, topics, words):
     return s
 
 
+# Owner-verified inventory, not channel amenity labels. Keep this override at
+# query time so an older cached pack or tomorrow's refresh can't undo it.
+HIGH_CHAIR_HOMES = frozenset({"cc106", "cc114", "enf", "comal", "gla", "sea"})
+FAMILY_GEAR_RX = re.compile(
+    r"\b(?:pack[\W_]*(?:n|and)[\W_]*play|play[\W_]*pen|play[\W_]*yard|playard|"
+    r"high[\W_]*chairs?|cribs?|travel[\W_]*cots?)\b", re.I
+)
+
+
+def _family_gear(key):
+    if key in HIGH_CHAIR_HOMES:
+        return "A high chair and a Pack ’n Play are provided. No separate playpen is provided; a separate crib is not confirmed."
+    return "A Pack ’n Play is provided. No high chair or separate playpen is provided; a separate crib is not confirmed."
+
+
 def query(key, topic_text, limit=7):
     """Answer pack for one home and question. Pure memory; a few milliseconds."""
     h = PACK["homes"].get(key)
     if not h:
         return {"found": False, "reason": "home_not_in_pack"}
     topics = topics_for(topic_text)
+    gear_question = bool(FAMILY_GEAR_RX.search(topic_text or ""))
+    if gear_question and "family" not in topics:
+        topics.append("family")
     words = [w for w in re.findall(r"[a-z0-9']{3,}", (topic_text or "").lower()) if w not in {"the", "and", "for", "have", "does", "what", "where", "how", "many", "there", "any", "your", "with", "that", "this", "are", "you"}]
     out = {"found": True, "topics": topics or ["general"]}
     f = h["facts"]
     if "beds" in topics or "bathrooms" in topics or not topics:
         out["capacity"] = {"sleeps": f.get("sleeps"), "bedrooms": f.get("bedrooms"), "bathrooms": f.get("bathrooms"), "beds": f.get("beds"), "bed_types_on_file": f.get("bed_types")}
-    ranked = sorted(h["chunks"], key=lambda c: -_score(c, topics, words))
+    ranked = sorted((c for c in h["chunks"] if not FAMILY_GEAR_RX.search(c["x"])),
+                    key=lambda c: -_score(c, topics, words))
+    amenities = [a for a in h["amenities"] if not FAMILY_GEAR_RX.search(a)]
     picked = []
     for c in ranked:
         if len(picked) >= limit or _score(c, topics, words) < (3 if topics else 1):
@@ -429,11 +449,15 @@ def query(key, topic_text, limit=7):
         picked.append(c)
     picked = picked or ranked[:3]
     out["facts"] = [{"say": c["x"], "from": c["s"]} for c in picked]
+    show_gear = gear_question or "family" in topics or "amenities" in topics or not topics
+    if show_gear:
+        out["facts"].insert(0, {"say": _family_gear(key), "from": "Owner-verified family gear"})
     if "amenities" in topics or not topics:
-        out["amenities"] = h["amenities"][:80]
+        verified_gear = ["Pack ’n Play"] + (["High chair"] if key in HIGH_CHAIR_HOMES else [])
+        out["amenities"] = (verified_gear + amenities)[:80]
     elif topics:
         rxs = [TOPIC_RX[t] for t in topics if t in TOPIC_RX]
-        am = [a for a in h["amenities"] if any(rx.search(a) for rx in rxs)]
+        am = [a for a in amenities if any(rx.search(a) for rx in rxs)]
         if am:
             out["amenities_matching"] = am[:25]
     if "upsells" in topics or "fees" in topics:
@@ -442,7 +466,7 @@ def query(key, topic_text, limit=7):
             out["early_checkin_prices"] = h["tiers"]["early"]; out["late_checkout_prices"] = h["tiers"]["late"]
     if "pool" in topics:
         out["has_pool"] = h["has_pool"]; out["has_hot_tub"] = h["has_hot_tub"]
-    if not picked or all(_score(c, topics, words) < 1 for c in picked):
+    if not gear_question and (not picked or all(_score(c, topics, words) < 1 for c in picked)):
         out["documented"] = False
     out["gaps"] = [g for g in h["gaps"] if any(t in g.lower() for t in topics + words[:3])][:3]
     return out
