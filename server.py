@@ -170,7 +170,7 @@ _HOMES = {      # listing id -> (spoken_name, full_address)
     "67c724f23985db0013d4cd1e": ("1701 MLK Unit 202", f"{_MLK_FULL}, Unit 202, {_MLK_ZIP}"),
     "67c724f8341e7000127ab7b8": ("1701 MLK Unit 201", f"{_MLK_FULL}, Unit 201, {_MLK_ZIP}"),
     "67c7253273ad98001942ca27": ("1701 MLK Units 201 and 202", f"{_MLK_FULL}, Units 201 and 202, {_MLK_ZIP}"),
-    "6ad9250e2601d60013a8d214": ("114 Captains Cove", "114 Captains Cove, Cottonwood Shores, TX 78657"),
+    "6ad9250e2601d60013a8d214": ("114 Captains Cove", "114 Captains Cove, Cottonwood Shores, TX 78657 (tell carriers Captains Cove, Cottonwood Shores, not Captains Row)"),
     "67c72538d739fe00189d0217": ("106 Captains Cove", "106 Captains Cove, Cottonwood Shores, TX 78657 (also known as 4900 RM 2147, Horseshoe Bay, TX 78657)"),
     "67c724e91d0ce7001642fb78": ("2312 Enfield", "2312 Enfield Road, Unit 1, Austin, TX 78703"),
     "67c7251c2fd71b00123181a4": ("1193 Comal", "1193 Comal Street, Austin, TX 78702"),
@@ -1342,6 +1342,48 @@ def _pack_loop():
         time.sleep(1800)
 
 
+# Address rule (Brooks, Dec 15, 2026, pt902u): a street address is only for a caller verified by lookup_reservation (full_address).
+# property_info answers unverified callers too, so its text is scrubbed of every property street address, unit number and zip.
+HOME_AREA = {"cc106": "the Lake LBJ home in the Horseshoe Bay / Cottonwood Shores area", "cc114": "the Lake LBJ home in the Horseshoe Bay / Cottonwood Shores area",
+             "enf": "the home in Old West Austin", "comal": "the home in East Austin", "gla": "the home in Carbondale, Colorado",
+             "sea": "the San Luis Resort residence in Galveston", "v113": "the Breckenridge home", "v305": "the Breckenridge home",
+             "mlk108": "the East Austin home near UT", "mlk109": "the East Austin home near UT", "mlk202": "the East Austin home near UT",
+             "combo": "the two East Austin homes near UT"}
+_CITY_RX = r"(?:Cottonwood\s+Shores|Horseshoe\s+Bay|Austin|Carbondale|Breckenridge|Galveston)"
+_TAIL_RX = r"(?:,?\s*" + _CITY_RX + r")?(?:,?\s*(?:TX|Texas|CO|Colorado)\b)?(?:,?\s*\d{5}(?:-\d{4})?\b)?(?:,\s*(?:USA|United\s+States))?"
+_ADDR_SCRUB = [
+    re.compile(r"\b(?:106|114)\s+Captains?\s+C(?:ove|v)\b\.?" + _TAIL_RX, re.I),
+    re.compile(r"\b4900\s+(?:(?:RM|FM|RR)\s*-?\s*2147|Ranch[- ]to[- ]Market\s+(?:Road|Rd)\.?\s*2147)(?:\s*\((?:FM|RM|RR)\s*2147\))?" + _TAIL_RX, re.I),
+    re.compile(r"\b2312\s+Enfield(?:\s+(?:Road|Rd)\b\.?)?(?:,?\s+Unit\s+1\b)?" + _TAIL_RX, re.I),
+    re.compile(r"\b1193\s+Comal(?:\s+(?:Street|St)\b\.?)?" + _TAIL_RX, re.I),
+    re.compile(r"\b10\s+Glassier(?:\s+(?:Lane|Ln)\b\.?)?" + _TAIL_RX, re.I),
+    re.compile(r"\b5220\s+Seawall(?:\s+(?:Boulevard|Blvd)\b\.?)?" + _TAIL_RX, re.I),
+    re.compile(r"\b(?:113|305)\s+Village\s+Point(?:\s+(?:Drive|Dr)\b\.?)?" + _TAIL_RX, re.I),
+    re.compile(r"\b1701\s+(?:East\s+|E\.?\s+)?(?:Martin\s+Luther\s+King(?:\s+(?:Jr|Junior)\b\.?)?|MLK)(?:\s+Jr\b\.?)?(?:\s+(?:Boulevard|Blvd)\b\.?)?"
+               r"(?:,?\s+(?:unit|units)\s+\d{3}(?:\s+(?:and|&)\s+\d{3})?)?" + _TAIL_RX, re.I),
+    re.compile(r"\(?\b(?:condo|unit|room)\s+1532\)?|\b(?:the\s+)?(?:unit\s+)?door\s+(?:is\s+)?labeled\s+1532(?:/33)?\b|\b1532(?:/33)?\b", re.I),
+    re.compile(r"\b1701\s+(?:East|E\.?|MLK|Martin)\b[^,;)\n\"]{0,40}", re.I),          # truncated labels like "1701 East Marti"
+    re.compile(r"\b(?:106|114)\s+Capt\w*(?:\s+C\w*)?|\b2312\s+Enf\w*|\b1193\s+Com\w*|\b10\s+Glassi\w*|\b5220\s+Sea\w*|\b(?:113|305)\s+Vill\w*(?:\s+Po\w*)?|\b4900\s+R\w*", re.I),
+    re.compile(r"\b(?:7870[23]|78721|78657|81623|80424|77551)\b"),
+]
+ADDRESS_RULE_UNVERIFIED = ("The caller is NOT verified. Never say a street address, a house number with its street, a unit number or a zip code, and never "
+                           "confirm or correct an address the caller guesses. Give only the town or area. If they need the address, verify them with "
+                           "lookup_reservation first; its full_address is the only source of the address.")
+
+
+def scrub_addresses(o):
+    """Remove property street addresses (any depth) from a tool result meant for an unverified caller."""
+    if isinstance(o, str):
+        for rx in _ADDR_SCRUB:
+            o = rx.sub("[address withheld until the guest is verified]", o)
+        return o
+    if isinstance(o, list):
+        return [scrub_addresses(x) for x in o]
+    if isinstance(o, dict):
+        return {k: scrub_addresses(v) for k, v in o.items()}
+    return o
+
+
 def _home_key(rsv, said=None):
     return PP.resolve_home(said or "", (rsv or {}).get("listing_id")) or PP.resolve_home((rsv or {}).get("nickname") or "")
 
@@ -1370,6 +1412,10 @@ def property_info(call_id, args):
             out["dallas_memory"] = mem; out["documented"] = True
     out["rules"] = ("Answer from `facts` in plain words, a few sentences, and say 'from the photos' for items marked from photos. Never read a code, password or Wi-Fi detail. "
                     "If `documented` is false, say you don't have that detail and offer to take a message; do not guess.")
+    if not rsv:          # unverified caller: town or area only, never a street address
+        out = scrub_addresses(out)
+        out["home"] = HOME_AREA.get(key, "the home")
+        out["address_rule"] = ADDRESS_RULE_UNVERIFIED
     return out
 
 

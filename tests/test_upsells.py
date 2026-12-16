@@ -85,7 +85,8 @@ class PropertyInfo(Up):
 
     def test_names_a_home_without_a_call(self):
         out = S.property_info("none", {"topic": "TV", "property": "2312 Enfield"})
-        self.assertEqual(out["home"], "2312 Enfield")
+        self.assertEqual(out["home"], "the home in Old West Austin")      # unverified caller: area only (address rule, Dec 15)
+        self.assertTrue(out["facts"])
 
     def test_no_pool_home_says_so(self):
         self.rsv(MLK109)
