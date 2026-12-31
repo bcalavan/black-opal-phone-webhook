@@ -76,6 +76,23 @@ class Pack(unittest.TestCase):
     def test_speaks_i_d(self):
         self.assertNotRegex(json.dumps(S.speakable({"x": "photo ID upload"})), r"\bID\b")
 
+    def test_enfield_has_three_bedrooms_plus_open_bunk_room(self):
+        enf = PP.PACK["homes"]["enf"]
+        self.assertEqual(enf["facts"]["bedrooms"], 3)
+        self.assertEqual(enf["facts"]["bathrooms"], 2.5)
+        self.assertEqual(enf["facts"]["sleeps"], 11)
+        r = PP.query("enf", "how many bedrooms and beds")
+        self.assertEqual(r["capacity"]["bedrooms"], 3)
+        self.assertEqual(r["capacity"]["bathrooms"], 2.5)
+        self.assertEqual(r["capacity"]["sleeps"], 11)
+        blob = json.dumps({"facts": enf["facts"], "chunks": enf["chunks"], "gaps": enf["gaps"], "answer": r})
+        self.assertNotRegex(blob, r"4 bedrooms|4BR|4-bedroom|Luxury 4BR")
+        self.assertIn("open bunk room", blob.lower())
+        self.assertIn("no door", blob.lower())
+        combo = PP.query("combo", "how many bedrooms")
+        self.assertEqual(PP.PACK["homes"]["combo"]["facts"]["bedrooms"], 4)
+        self.assertEqual(combo["capacity"]["bedrooms"], 4)
+
 
 class PropertyInfo(Up):
     def test_defaults_to_the_verified_home(self):

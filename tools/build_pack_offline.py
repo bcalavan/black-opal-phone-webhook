@@ -31,7 +31,7 @@ PHOTOS = {
     "gla": ["A large hot tub in the backyard.", "An air hockey table in the game room.", "A ping pong table in the garage.", "An EV charger in the garage.",
             "A fire pit on the back patio.", "Bunk beds in two bedrooms.", "Both an espresso machine and a drip coffee maker in the kitchen.", "A covered porch with Adirondack chairs and a fireplace in the living room.",
             "A washer and dryer in the laundry room."],
-    "enf": ["A small plunge pool with an artificial putting green in the walled backyard.", "A bunk bed in one room.", "A stacked washer and dryer.", "A TV in the main living room."],
+    "enf": ["A small plunge pool with an artificial putting green in the walled backyard.", "An open bunk room with no door and 3 twin bunk beds in a shared sleeping area.", "A stacked washer and dryer.", "A TV in the main living room."],
     "v305": ["A gas fireplace with a TV in the living room.", "A desk with a monitor in a work nook.", "Twin-over-full bunk beds in a bunk room.", "A washer and dryer.", "TVs in the bedrooms."],
 }
 GAPS = {k: [] for k in KB_FILES}
