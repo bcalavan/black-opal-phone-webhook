@@ -355,8 +355,63 @@ def _merge_troubleshooting(homes):
     return homes
 
 
+# Owner-verified Enfield layout. Guesty/Enso/web still say 4 bedrooms because they count the
+# open bunk room as a bedroom. Keep this override at pack-load time so a cached pack or the
+# daily refresh can't undo it. Other homes are left unchanged.
+ENF_SLEEP = (
+    "Sleeps up to 11 guests. 3 bedrooms and 2.5 bathrooms, plus an open bunk room with no door "
+    "(3 twin bunk beds in a shared sleeping area). Beds: 1 king, 2 queens, 3 twin bunks, 1 queen sleeper sofa."
+)
+ENF_FACTS = {
+    "sleeps": 11, "bedrooms": 3, "bathrooms": 2.5, "beds": 7,
+    "bed_types": {"king bed": 1, "queen bed": 2, "twin bunk bed": 3, "queen sleeper sofa": 1},
+}
+_ENF_TEXT_FIXES = (
+    ("Luxury 4BR Haven", "Luxury 3-bedroom Haven"),
+    ("4 bedrooms2.5 bathrooms", "3 bedrooms, plus an open bunk room, 2.5 bathrooms "),
+    ("a modern 4BR, 2.5BA retreat", "a modern 3-bedroom, 2.5-bath plus open bunk room retreat"),
+    ("4-bedroom, 2.5-bath home", "3-bedroom, 2.5-bath plus open bunk room home"),
+    ("3-bedroom, 2.5-bath plus bunk room home", "3-bedroom, 2.5-bath home plus an open bunk room with no door"),
+    ("Sleeps up to 11 guests. 4 bedrooms, 2.5 bathrooms, 7 beds in the listing. Bed types on file: 1 king bed, 2 queen beds, 1 sofa bed, 3 twin beds.",
+     ENF_SLEEP),
+    ("Guest Bedrooms: 1 Queen bed and 1 king bed", "Guest Bedrooms: 2 Queen beds"),
+    ("Bedrooms: 1 Queen bed and 1 king bed", "Guest Bedrooms: 2 Queen beds"),
+    ("Flex Room: 3 Twin bunk beds", "Open bunk room with no door: 3 twin bunk beds in a shared sleeping area"),
+    ("Upstairs Lounge: Sleeper sofa for extra guests", "Upstairs Lounge: Queen sleeper sofa for extra guests"),
+    ("From photos: A bunk bed in one room.", "From photos: An open bunk room with no door and 3 twin bunk beds in a shared sleeping area."),
+    ("A bunk bed in one room.", "An open bunk room with no door and 3 twin bunk beds in a shared sleeping area."),
+)
+_ENF_STALE_GAPS = frozenset({
+    "Bedroom and bed layout aren't documented in Enso or Prohost.",
+    "Don't quote a bed count.",
+})
+
+
+def _fix_enf_text(text):
+    t = text or ""
+    for old, new in _ENF_TEXT_FIXES:
+        t = t.replace(old, new)
+    return t
+
+
+def owner_verified_enfield(home):
+    """Rewrite one Enfield home dict in place: 3 bedrooms plus an open bunk room, never a 4th bedroom."""
+    if not home:
+        return home
+    facts = dict(home.get("facts") or {})
+    facts.update(ENF_FACTS)
+    home["facts"] = facts
+    for c in home.get("chunks") or []:
+        if "x" in c:
+            c["x"] = _fix_enf_text(c["x"])
+    home["gaps"] = [g for g in (home.get("gaps") or []) if g not in _ENF_STALE_GAPS]
+    return home
+
+
 def set_pack(pack, source):
     homes = _merge_troubleshooting(pack["homes"])
+    if "enf" in homes:
+        owner_verified_enfield(homes["enf"])
     with _LOCK:
         PACK["homes"] = homes; PACK["built_at"] = pack.get("built_at"); PACK["source"] = source
 
@@ -436,6 +491,8 @@ def query(key, topic_text, limit=7):
     f = h["facts"]
     if "beds" in topics or "bathrooms" in topics or not topics:
         out["capacity"] = {"sleeps": f.get("sleeps"), "bedrooms": f.get("bedrooms"), "bathrooms": f.get("bathrooms"), "beds": f.get("beds"), "bed_types_on_file": f.get("bed_types")}
+        if key == "enf":
+            out["capacity"] = {"sleeps": 11, "bedrooms": 3, "bathrooms": 2.5, "beds": 7, "bed_types_on_file": dict(ENF_FACTS["bed_types"])}
     ranked = sorted((c for c in h["chunks"] if not FAMILY_GEAR_RX.search(c["x"])),
                     key=lambda c: -_score(c, topics, words))
     amenities = [a for a in h["amenities"] if not FAMILY_GEAR_RX.search(a)]
@@ -449,6 +506,8 @@ def query(key, topic_text, limit=7):
         picked.append(c)
     picked = picked or ranked[:3]
     out["facts"] = [{"say": c["x"], "from": c["s"]} for c in picked]
+    if key == "enf" and ("beds" in topics or "bathrooms" in topics or not topics):
+        out["facts"].insert(0, {"say": ENF_SLEEP, "from": "Owner-verified sleeping layout"})
     show_gear = gear_question or "family" in topics or "amenities" in topics or not topics
     if show_gear:
         out["facts"].insert(0, {"say": _family_gear(key), "from": "Owner-verified family gear"})
